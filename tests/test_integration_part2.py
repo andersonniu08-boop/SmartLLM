@@ -644,6 +644,7 @@ async def test_e2e_cli_steering_and_dual_regime_benchmark_harness(
             )
             == 0
         )
+        capsys.readouterr()
         assert (
             await run_cli_async(
                 [
