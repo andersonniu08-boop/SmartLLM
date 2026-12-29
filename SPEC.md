@@ -180,12 +180,12 @@ Shared test fakes committed in baseline: `tests/fakes.py` (`MockModelClient`, `M
   - Extracts all touched paths BEFORE mutating the worktree. Rejects any path containing `..` or absolute paths or matching any glob in `protected_paths`.
   - On protected-path violation: leaves worktree clean, does NOT commit, returns `StateRef(ref_id=env.state_ref.ref_id, domain="code_git", metadata={..., "protected_path_violation": True, "violated_paths": [...], "patch_error": ...})`.
   - On empty or malformed/non-applying patch: restores worktree cleanly (`git reset --hard` + `git clean -fd`), does NOT commit, returns `StateRef(ref_id=env.state_ref.ref_id, domain="code_git", metadata={..., "patch_failed": True, "patch_error": ...})`.
-  - On clean apply: computes `DiffStat` (`files_changed`, `insertions`, `deletions`, `changed_paths`), commits inside the detached worktree with local git author config (never modifying global git config), writes detached ref `refs/smartllm/<session_key>/<node_key>`, and returns new `StateRef` with the new commit SHA + `diff_stat` in metadata.
+  - On clean apply: computes `DiffStat` (`files_changed`, `insertions`, `deletions`, `changed_paths`), stages only explicitly touched candidate paths (`git add -A -- <paths>` so test-runner caches are never staged), commits inside the detached worktree with local git author config (never modifying global git config), writes detached ref `refs/smartllm/<session_key>/<node_key>`, and returns new `StateRef` with the new commit SHA + `diff_stat` in metadata.
 - `verify_deterministic(env, state)`:
   - If `state.metadata.get("protected_path_violation")`: returns `GroundingSignal(passed_all=False, stage_reached=VerificationStage.PATCH_FAILED, deterministic_score=0.0, protected_path_violation=True, error_signature=..., error_excerpt=...)` immediately without running commands.
   - If `state.metadata.get("patch_failed")`: returns `GroundingSignal(passed_all=False, stage_reached=VerificationStage.PATCH_FAILED, deterministic_score=0.0, error_signature=..., error_excerpt=...)` immediately.
-  - Before running any command, recomputes SHA256 hashes of all `protected_paths` files inside `env.workdir` and compares against `protected_hashes` (also rejecting any newly added or deleted files matching `protected_paths`): on mismatch, returns `protected_path_violation=True` immediately without running commands.
-  - Executes each command in `verify_commands` inside `env.workdir` with `command_timeout_seconds` timeout, terminating subprocesses cleanly on timeout.
+  - Before running any command, recomputes SHA256 hashes of all `protected_paths` files inside `env.workdir` (ignoring `.git`, `__pycache__`, and `.pytest_cache` directories) and compares against `protected_hashes` (also rejecting any newly added or deleted files matching `protected_paths`): on mismatch, returns `protected_path_violation=True` immediately without running commands.
+  - Executes each command in `verify_commands` inside `env.workdir` (with `PYTHONDONTWRITEBYTECODE=1`) and `command_timeout_seconds` timeout. On timeout, MUST terminate subprocesses with bounded fallback timeouts so Windows sandboxes never hang: call `proc.kill()`, run any optional `taskkill /F /T /PID <pid>` with `timeout=2.0` (suppressing errors/timeouts), drain `proc.communicate(timeout=2.0)` with fallback pipe close (`proc.stdout.close()` / `proc.stderr.close()`), and return `timed_out=True` promptly.
   - Classifies `stage_reached`, `passed_checks`, `total_checks`, `deterministic_score` in `[0.0, 1.0]`:
     - Timeout → `timed_out=True`, `passed_all=False`, `stage_reached=VerificationStage.TESTS_FAILED`, `deterministic_score=0.0`.
     - `SyntaxError` / `IndentationError` → `SYNTAX_FAILED` (`0.1`).
@@ -228,6 +228,7 @@ Shared test fakes committed in baseline: `tests/fakes.py` (`MockModelClient`, `M
 - `StagnationCircuitBreaker` does NOT reset stagnation when a lower stage (`syntax_failed` / `patch_failed`) introduces a novel `error_signature` after the session has already reached `tests_failed`.
 - `EffortRouter` in `OVERNIGHT_LOCAL` caps concurrency to `<= 2` even if `concurrency.max_concurrency` is configured higher.
 - `CodeGitAdapter` leaves zero leftover worktrees (`git worktree list` shows only host repo) and zero dirty files (`git status --porcelain` empty) after clean apply, patch failure, protected violation, timeout, or `run_probe`.
+- On Windows, subprocess timeout teardown MUST never hang waiting on `taskkill` or inherited stdout/stderr pipes: always bound `taskkill` and post-kill `communicate()` with short timeouts (<= 2s), fall back to `proc.kill()` + closing pipes, and return `timed_out=True` promptly.
 
 ---
 
