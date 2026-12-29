@@ -1,13 +1,15 @@
-"""Dual-regime budget-matched benchmark harness (Slice 5 stub)."""
+"""Dual-regime budget-matched benchmark harness."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import inspect
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
 from smartllm.adapters.base import DomainAdapter
 from smartllm.config import SmartLLMConfig
+from smartllm.core.orchestrator import Orchestrator
 from smartllm.core.router import EffortRouter
 from smartllm.memory.store import FailureLedger, SearchStore
 from smartllm.providers.base import EmbeddingClient
@@ -76,8 +78,71 @@ class BenchmarkSummary:
         )
 
 
+def _configure_for_baseline(
+    base: SmartLLMConfig,
+    baseline: BaselineKind,
+    mode: EconomicMode,
+) -> SmartLLMConfig:
+    """Return a SmartLLMConfig tuned to reproduce the requested baseline under `mode`."""
+    session_updates: dict[str, object] = {"mode": mode}
+    if mode == EconomicMode.OVERNIGHT_LOCAL:
+        session_updates["max_usd_budget"] = 0.0
+
+    models = base.models
+    concurrency = base.concurrency
+
+    if baseline == BaselineKind.SINGLE_WORKER:
+        session_updates["max_iterations"] = 1
+        concurrency = concurrency.model_copy(
+            update={
+                "default_branch_width": 1,
+                "easy_branch_width": 1,
+                "hard_branch_width": 1,
+            }
+        )
+    elif baseline == BaselineKind.SINGLE_CRITIC:
+        session_updates["max_iterations"] = 1
+        models = models.model_copy(update={"worker_model": models.critic_model})
+        concurrency = concurrency.model_copy(
+            update={
+                "default_branch_width": 1,
+                "easy_branch_width": 1,
+                "hard_branch_width": 1,
+            }
+        )
+    elif baseline == BaselineKind.BEST_OF_N_WORKER:
+        session_updates["max_iterations"] = 1
+        width = max(4, concurrency.default_branch_width)
+        concurrency = concurrency.model_copy(
+            update={
+                "default_branch_width": width,
+                "easy_branch_width": width,
+                "hard_branch_width": width,
+            }
+        )
+    elif baseline == BaselineKind.SEQUENTIAL_CRITIC:
+        models = models.model_copy(update={"worker_model": models.critic_model})
+        concurrency = concurrency.model_copy(
+            update={
+                "default_branch_width": 1,
+                "easy_branch_width": 1,
+                "hard_branch_width": 1,
+            }
+        )
+    elif baseline == BaselineKind.SMARTLLM_HYBRID:
+        pass
+
+    return base.model_copy(
+        update={
+            "session": base.session.model_copy(update=session_updates),
+            "models": models,
+            "concurrency": concurrency,
+        }
+    )
+
+
 class BenchmarkHarness:
-    """Runs fixed task suites under dollar-matched and wall-clock-matched budgets (Slice 5 stub)."""
+    """Runs fixed task suites under dollar-matched and wall-clock-matched budgets."""
 
     def __init__(
         self,
@@ -88,7 +153,8 @@ class BenchmarkHarness:
         adapter: DomainAdapter | None = None,
         router: EffortRouter | None = None,
         embeddings: EmbeddingClient | None = None,
-        task_runner: Callable[[TaskSpec, BaselineKind], RunResult] | None = None,
+        task_runner: Callable[[TaskSpec, BaselineKind], RunResult | Awaitable[RunResult]]
+        | None = None,
     ) -> None:
         self._config = config
         self._store = store
@@ -105,6 +171,57 @@ class BenchmarkHarness:
         *,
         mode: EconomicMode | None = None,
     ) -> BenchmarkSummary:
-        raise NotImplementedError(
-            "Slice 5: execute matched-budget baseline runs and compute diagnostic metrics."
+        effective_mode = mode or (
+            self._config.session.mode if self._config is not None else EconomicMode.METERED_API
+        )
+        results: list[RunResult] = []
+
+        if self._task_runner is not None:
+            for task in tasks:
+                outcome = self._task_runner(task, baseline)
+                if inspect.isawaitable(outcome):
+                    result = await outcome
+                else:
+                    result = outcome
+                results.append(result)
+            return BenchmarkSummary.from_results(
+                baseline,
+                results,
+                mode=effective_mode,
+            )
+
+        if (
+            self._config is None
+            or self._store is None
+            or self._failure_ledger is None
+            or self._adapter is None
+            or self._router is None
+            or self._embeddings is None
+        ):
+            raise ValueError(
+                "BenchmarkHarness requires either task_runner or all orchestrator dependencies "
+                "(config, store, failure_ledger, adapter, router, embeddings)."
+            )
+
+        baseline_cfg = _configure_for_baseline(self._config, baseline, effective_mode)
+        router = (
+            EffortRouter(baseline_cfg, self._router._clients)
+            if hasattr(self._router, "_clients")
+            else self._router
+        )
+        orchestrator = Orchestrator(
+            config=baseline_cfg,
+            store=self._store,
+            failure_ledger=self._failure_ledger,
+            adapter=self._adapter,
+            router=router,
+            embeddings=self._embeddings,
+        )
+        for task in tasks:
+            results.append(await orchestrator.run(task))
+
+        return BenchmarkSummary.from_results(
+            baseline,
+            results,
+            mode=effective_mode,
         )
