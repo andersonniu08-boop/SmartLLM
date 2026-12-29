@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
-from collections.abc import AsyncIterator
+import sys
+from collections.abc import AsyncIterator, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -77,6 +79,14 @@ def _make_task(task_id: str = "task-storage-1", domain: str = "code_git") -> Tas
         ),
         metadata={"priority": "high"},
     )
+
+
+@pytest.fixture(scope="module")
+def _asyncio_loop_factory() -> Callable[[], asyncio.AbstractEventLoop] | None:
+    """Use SelectorEventLoop on Windows because psycopg 3 async rejects ProactorEventLoop."""
+    if sys.platform == "win32":
+        return asyncio.SelectorEventLoop
+    return None
 
 
 @pytest_asyncio.fixture

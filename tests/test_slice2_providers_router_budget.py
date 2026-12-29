@@ -125,6 +125,31 @@ stagnation_window_k = 3
 [concurrency]
 max_concurrency = 4
 max_retries = 2
+
+[models.worker_model]
+provider = "google_genai"
+model = "gemini-helium"
+reasoning_effort = "low"
+
+[models.critic_model]
+provider = "google_genai"
+model = "gemini-helium"
+reasoning_effort = "high"
+
+[models.probe_model]
+provider = "google_genai"
+model = "gemini-helium"
+reasoning_effort = "high"
+
+[models.compressor_model]
+provider = "google_genai"
+model = "gemini-3.5-flash-lite"
+reasoning_effort = "minimal"
+
+[models.escalate_model]
+provider = "google_genai"
+model = "gemini-4-neon"
+reasoning_effort = "high"
 """,
         encoding="utf-8",
     )
@@ -333,9 +358,15 @@ async def test_google_genai_interactions_stateless_usage_and_429() -> None:
     inter1 = SimpleNamespace(
         id="inter-1",
         output_text="gemini-answer-1",
-        outputs=[
-            SimpleNamespace(type="thought", summary="thinking summary 1"),
-            SimpleNamespace(type="text", text="gemini-answer-1"),
+        steps=[
+            SimpleNamespace(
+                type="thought",
+                summary=[SimpleNamespace(type="text", text="thinking summary 1")],
+            ),
+            SimpleNamespace(
+                type="model_output",
+                content=[SimpleNamespace(type="text", text="gemini-answer-1")],
+            ),
         ],
         usage=SimpleNamespace(
             total_input_tokens=800,
@@ -348,9 +379,14 @@ async def test_google_genai_interactions_stateless_usage_and_429() -> None:
     inter2 = SimpleNamespace(
         id="inter-2",
         output_text=None,
-        outputs=[
-            SimpleNamespace(type="text", text="part-A "),
-            SimpleNamespace(type="text", text="part-B"),
+        steps=[
+            SimpleNamespace(
+                type="model_output",
+                content=[
+                    SimpleNamespace(type="text", text="part-A "),
+                    SimpleNamespace(type="text", text="part-B"),
+                ],
+            ),
         ],
         usage=SimpleNamespace(
             total_input_tokens=100,
