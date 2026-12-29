@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: smartllm-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-smartllm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-smartllm}
+      POSTGRES_DB: ${POSTGRES_DB:-smartllm}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - smartllm_pgdata:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-smartllm} -d ${POSTGRES_DB:-smartllm}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  smartllm_pgdata:
