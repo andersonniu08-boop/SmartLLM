@@ -1,122 +1,129 @@
-"""Configuration models and environment defaults for SmartLLM."""
+"""Unified Pydantic v2 configuration schema, TOML loader, and presets (Slice 2 stub)."""
 
 from __future__ import annotations
 
-import os
-from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
 
-from smartllm.types import EffortLevel, Role
+from pydantic import BaseModel, Field
 
+from smartllm.memory.models import SessionCaps
+from smartllm.providers.base import ModelPricing
+from smartllm.types import EconomicMode, EffortLevel, RoleSlot
 
-@dataclass(frozen=True, slots=True)
-class BudgetLimits:
-    """Hard stopping bounds for an anytime search run."""
-
-    max_total_tokens: int = 500_000
-    max_usd_budget: float = 2.00
-    max_wall_clock_seconds: float = 600.0
-    max_iterations: int = 40
-    stagnation_prune_threshold: int = 3
-    min_marginal_gain_per_10k_tokens: float = 0.01
+PresetName = Literal["flash_effort_split", "hybrid_frontier_byok", "overnight_local"]
 
 
-@dataclass(frozen=True, slots=True)
-class ConcurrencyConfig:
-    """Rate-limit and parallel worker bounds."""
+class PricingConfig(BaseModel):
+    """Per-million-token USD pricing table for a configured model slot."""
 
-    max_concurrency: int = 6
-    default_branch_width: int = 4
-    easy_branch_width: int = 2
-    hard_branch_width: int = 6
-    max_retries: int = 4
-    base_backoff_seconds: float = 1.0
+    input_per_1m_usd: float = Field(default=0.0, ge=0.0)
+    output_per_1m_usd: float = Field(default=0.0, ge=0.0)
+    thought_per_1m_usd: float | None = Field(default=None, ge=0.0)
+    cached_input_per_1m_usd: float = Field(default=0.0, ge=0.0)
+
+    def to_model_pricing(self) -> ModelPricing:
+        return ModelPricing(
+            input_per_1m_usd=self.input_per_1m_usd,
+            output_per_1m_usd=self.output_per_1m_usd,
+            thought_per_1m_usd=self.thought_per_1m_usd,
+            cached_input_per_1m_usd=self.cached_input_per_1m_usd,
+        )
 
 
-@dataclass(frozen=True, slots=True)
-class RoleModelPolicy:
-    """Model + reasoning effort assignment for a specific SmartLLM role."""
+class RoleModelConfig(BaseModel):
+    """Uniform model configuration for any of the 5 pluggable role slots."""
 
     model: str
-    effort: EffortLevel
-    max_output_tokens: int = 8192
-    temperature: float | None = None
+    provider: str = "google_genai"
+    base_url: str | None = None
+    api_key_env: str | None = None
+    reasoning_effort: EffortLevel | None = None
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    max_output_tokens: int = Field(default=8192, gt=0)
+    seed: int | None = None
+    supports_temperature_with_thinking: bool = True
+    pricing: PricingConfig = Field(default_factory=PricingConfig)
 
 
-@dataclass(frozen=True, slots=True)
-class ProviderConfig:
-    """Provider settings for the default model and embedding clients."""
+class ModelsConfig(BaseModel):
+    """Five pluggable model role slots per DESIGN.md Layer 2."""
 
-    provider_name: str = "gemini"
-    default_model: str = "gemini-helium"
-    compressor_model: str = "gemini-3.5-flash-lite"
-    embedding_model: str = "gemini-embedding-001"
-    embedding_dim: int = 1536
-    api_key_env: str = "GEMINI_API_KEY"
-    store_interactions: bool = False
+    worker_model: RoleModelConfig
+    critic_model: RoleModelConfig
+    probe_model: RoleModelConfig
+    compressor_model: RoleModelConfig
+    escalate_model: RoleModelConfig
 
-
-def default_role_policies(
-    default_model: str = "gemini-helium",
-    compressor_model: str = "gemini-3.5-flash-lite",
-) -> dict[Role, RoleModelPolicy]:
-    """Default role-to-effort mapping per DESIGN.md Layer 2."""
-    return {
-        Role.PLANNER: RoleModelPolicy(model=default_model, effort=EffortLevel.HIGH),
-        Role.EXPANDER: RoleModelPolicy(model=default_model, effort=EffortLevel.LOW),
-        Role.ESCALATION_WORKER: RoleModelPolicy(model=default_model, effort=EffortLevel.HIGH),
-        Role.COMPRESSOR: RoleModelPolicy(
-            model=compressor_model,
-            effort=EffortLevel.MINIMAL,
-            max_output_tokens=2048,
-        ),
-        Role.PROBE_SYNTHESIZER: RoleModelPolicy(model=default_model, effort=EffortLevel.HIGH),
-        Role.CRITIC: RoleModelPolicy(model=default_model, effort=EffortLevel.HIGH),
-    }
+    def for_slot(self, slot: RoleSlot) -> RoleModelConfig:
+        return getattr(self, slot.value)  # type: ignore[no-any-return]
 
 
-@dataclass(frozen=True, slots=True)
-class SmartLLMConfig:
-    """Top-level SmartLLM runtime configuration."""
+class EmbeddingConfig(BaseModel):
+    """Embedding backend settings supporting both cloud and local OpenAI-compatible servers."""
+
+    provider: str = "google_genai"
+    model: str = "gemini-embedding-001"
+    dimensions: int = Field(default=1536, gt=0)
+    base_url: str | None = None
+    api_key_env: str | None = "GEMINI_API_KEY"
+
+
+class SessionConfig(BaseModel):
+    """Session-level economic mode, hard caps, and stagnation circuit-breaker defaults."""
+
+    mode: EconomicMode = EconomicMode.METERED_API
+    max_usd_budget: float = Field(default=2.0, ge=0.0)
+    max_total_tokens: int = Field(default=500_000, gt=0)
+    max_wall_clock_minutes: float = Field(default=60.0, gt=0.0)
+    max_iterations: int = Field(default=40, gt=0)
+    stagnation_window_k: int = Field(default=3, gt=0)
+    stagnation_epsilon: float = Field(default=1e-4, ge=0.0)
+
+    def to_session_caps(self) -> SessionCaps:
+        return SessionCaps(
+            max_usd_budget=self.max_usd_budget,
+            max_total_tokens=self.max_total_tokens,
+            max_wall_clock_minutes=self.max_wall_clock_minutes,
+            max_iterations=self.max_iterations,
+            stagnation_window_k=self.stagnation_window_k,
+        )
+
+
+class ConcurrencyConfig(BaseModel):
+    """Concurrency and rate-limit backoff settings."""
+
+    max_concurrency: int = Field(default=6, gt=0)
+    default_branch_width: int = Field(default=4, gt=0)
+    easy_branch_width: int = Field(default=2, gt=0)
+    hard_branch_width: int = Field(default=6, gt=0)
+    max_retries: int = Field(default=4, ge=0)
+    base_backoff_seconds: float = Field(default=1.0, gt=0.0)
+    max_backoff_seconds: float = Field(default=30.0, gt=0.0)
+
+
+class SmartLLMConfig(BaseModel):
+    """Top-level SmartLLM configuration loaded from smartllm.toml or presets."""
 
     database_url: str = "postgresql://smartllm:smartllm@localhost:5432/smartllm"
-    provider: ProviderConfig = field(default_factory=ProviderConfig)
-    budget: BudgetLimits = field(default_factory=BudgetLimits)
-    concurrency: ConcurrencyConfig = field(default_factory=ConcurrencyConfig)
-    role_policies: dict[Role, RoleModelPolicy] = field(default_factory=default_role_policies)
+    session: SessionConfig = Field(default_factory=SessionConfig)
+    models: ModelsConfig
+    embeddings: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
+    concurrency: ConcurrencyConfig = Field(default_factory=ConcurrencyConfig)
     event_log_path: str | None = None
     worktree_root: str | None = None
 
-    @classmethod
-    def from_env(cls) -> SmartLLMConfig:
-        """Build configuration from SMARTLLM_* environment variables."""
-        default_model = os.getenv("SMARTLLM_DEFAULT_MODEL", "gemini-helium")
-        compressor_model = os.getenv("SMARTLLM_COMPRESSOR_MODEL", "gemini-3.5-flash-lite")
-        return cls(
-            database_url=os.getenv(
-                "SMARTLLM_DATABASE_URL",
-                "postgresql://smartllm:smartllm@localhost:5432/smartllm",
-            ),
-            provider=ProviderConfig(
-                default_model=default_model,
-                compressor_model=compressor_model,
-                embedding_model=os.getenv("SMARTLLM_EMBEDDING_MODEL", "gemini-embedding-001"),
-                embedding_dim=int(os.getenv("SMARTLLM_EMBEDDING_DIM", "1536")),
-            ),
-            budget=BudgetLimits(
-                max_total_tokens=int(os.getenv("SMARTLLM_MAX_TOTAL_TOKENS", "500000")),
-                max_usd_budget=float(os.getenv("SMARTLLM_MAX_USD_BUDGET", "2.00")),
-                max_wall_clock_seconds=float(
-                    os.getenv("SMARTLLM_MAX_WALL_CLOCK_SECONDS", "600.0")
-                ),
-            ),
-            concurrency=ConcurrencyConfig(
-                max_concurrency=int(os.getenv("SMARTLLM_MAX_CONCURRENCY", "6")),
-                default_branch_width=int(os.getenv("SMARTLLM_DEFAULT_BRANCH_WIDTH", "4")),
-            ),
-            role_policies=default_role_policies(
-                default_model=default_model,
-                compressor_model=compressor_model,
-            ),
-            event_log_path=os.getenv("SMARTLLM_EVENT_LOG_PATH"),
-            worktree_root=os.getenv("SMARTLLM_WORKTREE_ROOT"),
+    def effective_max_concurrency(self) -> int:
+        raise NotImplementedError(
+            "Slice 2: cap concurrency to <=2 in overnight_local mode, use max_concurrency in API."
         )
+
+
+def preset_config(name: PresetName) -> SmartLLMConfig:
+    """Return one of the built-in SmartLLM role presets (Slice 2 stub)."""
+    raise NotImplementedError(f"Slice 2: build preset config '{name}'.")
+
+
+def load_config(path: str | Path) -> SmartLLMConfig:
+    """Load and validate a smartllm.toml file into SmartLLMConfig (Slice 2 stub)."""
+    raise NotImplementedError(f"Slice 2: load TOML configuration from {path}.")

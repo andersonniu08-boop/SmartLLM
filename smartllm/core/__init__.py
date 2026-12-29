@@ -1,18 +1,35 @@
 """Core SmartLLM search, routing, budget control, and orchestration."""
 
 from smartllm.core.ab_mcts import ABMCTSSelector, SelectionDecision, TreeAction
-from smartllm.core.budget import BudgetSnapshot, BudgetTracker
+from smartllm.core.budget import (
+    BudgetController,
+    BudgetSnapshot,
+    CircuitBreakerState,
+    IterationSignal,
+    StagnationCircuitBreaker,
+)
 from smartllm.core.orchestrator import Orchestrator
-from smartllm.core.router import EffortRouter, StrategyTemplate, DEFAULT_STRATEGY_TEMPLATES
+from smartllm.core.router import (
+    DEFAULT_STRATEGY_TEMPLATES,
+    EffortRouter,
+    EscalationBlockedError,
+    StrategyTemplate,
+    build_stable_prompt_prefix,
+)
 
 __all__ = [
     "ABMCTSSelector",
+    "BudgetController",
     "BudgetSnapshot",
-    "BudgetTracker",
+    "CircuitBreakerState",
     "DEFAULT_STRATEGY_TEMPLATES",
     "EffortRouter",
+    "EscalationBlockedError",
+    "IterationSignal",
     "Orchestrator",
     "SelectionDecision",
+    "StagnationCircuitBreaker",
     "StrategyTemplate",
     "TreeAction",
+    "build_stable_prompt_prefix",
 ]

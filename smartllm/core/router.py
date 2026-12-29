@@ -1,18 +1,21 @@
-"""Role-based effort router and orthogonal expansion strategy templates."""
+"""Model-agnostic role router and dual-mode concurrency scheduler (Slice 2 stub)."""
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from uuid import UUID
 
-from smartllm.config import RoleModelPolicy, default_role_policies
+from smartllm.config import SmartLLMConfig
+from smartllm.core.budget import BudgetController
 from smartllm.providers.base import ModelClient, ModelRequest, ModelResponse
-from smartllm.types import Role
+from smartllm.types import FailureLesson, Role, RoleSlot, SessionHint, TaskSpec
 
 
 @dataclass(frozen=True, slots=True)
 class StrategyTemplate:
-    """Orthogonal expansion strategy to prevent diversity collapse during GEN fan-out."""
+    """Orthogonal expansion strategy preventing diversity collapse during GEN fan-out."""
 
     tag: str
     directive: str
@@ -25,7 +28,10 @@ DEFAULT_STRATEGY_TEMPLATES: tuple[StrategyTemplate, ...] = (
     ),
     StrategyTemplate(
         tag="structural_refactor",
-        directive="Fix the underlying structural/invariant flaw cleanly rather than patching symptoms.",
+        directive=(
+            "Fix the underlying structural or invariant flaw cleanly "
+            "rather than patching symptoms."
+        ),
     ),
     StrategyTemplate(
         tag="alternative_algorithm",
@@ -38,40 +44,53 @@ DEFAULT_STRATEGY_TEMPLATES: tuple[StrategyTemplate, ...] = (
 )
 
 
+class EscalationBlockedError(RuntimeError):
+    """Raised when escalation is attempted without explicit approval or budget headroom."""
+
+
+def build_stable_prompt_prefix(
+    task: TaskSpec,
+    hints: Sequence[SessionHint] = (),
+) -> str:
+    """Construct a byte-stable shared prompt prefix for API prompt caching & local KV reuse."""
+    raise NotImplementedError(
+        "Slice 2: render deterministic shared prefix from task prompt, rubric, and sorted hints."
+    )
+
+
 class EffortRouter:
-    """Dispatches role-scoped ModelRequests with configured effort tiers."""
+    """Routes role invocations across the 5 pluggable model slots with dual-mode scheduling."""
 
     def __init__(
         self,
-        client: ModelClient,
-        policies: dict[Role, RoleModelPolicy] | None = None,
+        config: SmartLLMConfig,
+        clients: dict[RoleSlot, ModelClient] | ModelClient,
+        *,
+        budget_controller: BudgetController | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        self._client = client
-        self._policies = policies or default_role_policies()
+        self._config = config
+        self._clients = clients
+        self._budget_controller = budget_controller
+        self._sleep_fn = sleep_fn
 
-    def policy_for(self, role: Role) -> RoleModelPolicy:
-        return self._policies[role]
+    def effective_concurrency(self) -> int:
+        raise NotImplementedError("Slice 2: return mode-aware concurrency bound.")
 
     def build_request(
         self,
         role: Role,
         prompt: str,
         *,
+        shared_prefix: str = "",
         system_instruction: str | None = None,
         seed: int | None = None,
         node_id: UUID | None = None,
+        allow_escalation: bool = False,
     ) -> ModelRequest:
-        policy = self.policy_for(role)
-        return ModelRequest(
-            role=role,
-            model=policy.model,
-            effort=policy.effort,
-            prompt=prompt,
-            system_instruction=system_instruction,
-            max_output_tokens=policy.max_output_tokens,
-            temperature=policy.temperature,
-            seed=seed,
-            node_id=node_id,
+        raise NotImplementedError(
+            "Slice 2: resolve Role -> RoleSlot config, enforce escalation guard, "
+            "and omit unsupported temperature."
         )
 
     async def invoke(
@@ -79,15 +98,31 @@ class EffortRouter:
         role: Role,
         prompt: str,
         *,
+        shared_prefix: str = "",
         system_instruction: str | None = None,
         seed: int | None = None,
         node_id: UUID | None = None,
+        allow_escalation: bool = False,
     ) -> ModelResponse:
-        request = self.build_request(
-            role=role,
-            prompt=prompt,
-            system_instruction=system_instruction,
-            seed=seed,
-            node_id=node_id,
+        raise NotImplementedError(
+            "Slice 2: dispatch request through semaphore with RateLimitError exponential backoff."
         )
-        return await self._client.generate(request)
+
+    def build_gen_requests(
+        self,
+        task: TaskSpec,
+        node_context: str,
+        *,
+        branch_width: int,
+        failure_lessons: Sequence[FailureLesson] = (),
+        hints: Sequence[SessionHint] = (),
+        node_id: UUID | None = None,
+    ) -> list[ModelRequest]:
+        raise NotImplementedError(
+            "Slice 2: build N orthogonal worker requests with stable prefix + varied lessons."
+        )
+
+    async def fan_out(self, requests: Sequence[ModelRequest]) -> list[ModelResponse]:
+        raise NotImplementedError(
+            "Slice 2: execute requests respecting metered_api vs overnight_local concurrency."
+        )

@@ -1,4 +1,4 @@
-"""Budget-matched benchmark harness logging Oracle Pass@Tree vs. Selected Pass@1 (Slice 5 stub)."""
+"""Budget-matched benchmark harness logging Oracle Pass@Tree vs. Selected Pass@1 (Part 2 stub)."""
 
 from __future__ import annotations
 
@@ -9,10 +9,10 @@ from smartllm.types import RunResult, TaskSpec
 
 
 class BaselineKind(StrEnum):
-    SINGLE_LOW = "single_low"
-    SINGLE_HIGH = "single_high"
-    BEST_OF_N_LOW = "best_of_n_low"
-    SEQUENTIAL_HIGH = "sequential_high"
+    SINGLE_WORKER = "single_worker"
+    SINGLE_CRITIC = "single_critic"
+    BEST_OF_N_WORKER = "best_of_n_worker"
+    SEQUENTIAL_CRITIC = "sequential_critic"
     SMARTLLM_HYBRID = "smartllm_hybrid"
 
 
@@ -27,7 +27,7 @@ class BenchmarkSummary:
     mean_total_tokens: float
     mean_thought_tokens: float
     mean_usd: float
-    mean_wall_clock_seconds: float
+    mean_active_compute_seconds: float
 
     @classmethod
     def from_results(
@@ -42,7 +42,7 @@ class BenchmarkSummary:
                 mean_total_tokens=0.0,
                 mean_thought_tokens=0.0,
                 mean_usd=0.0,
-                mean_wall_clock_seconds=0.0,
+                mean_active_compute_seconds=0.0,
             )
         n = len(results)
         return cls(
@@ -53,12 +53,12 @@ class BenchmarkSummary:
             mean_total_tokens=sum(r.total_tokens for r in results) / n,
             mean_thought_tokens=sum(r.thought_tokens for r in results) / n,
             mean_usd=sum(r.total_usd for r in results) / n,
-            mean_wall_clock_seconds=sum(r.wall_clock_seconds for r in results) / n,
+            mean_active_compute_seconds=sum(r.active_compute_seconds for r in results) / n,
         )
 
 
 class BenchmarkHarness:
-    """Runs fixed task suites under strictly matched USD/token budgets (Slice 5 stub)."""
+    """Runs fixed task suites under dollar-matched and wall-clock-matched budgets (Slice 5 stub)."""
 
     async def evaluate_suite(
         self,
@@ -66,5 +66,5 @@ class BenchmarkHarness:
         baseline: BaselineKind,
     ) -> BenchmarkSummary:
         raise NotImplementedError(
-            "Slice 5: execute matched-budget baseline runs and compute scaling curves."
+            "Part 2 / Slice 5: execute matched-budget baseline runs and compute scaling curves."
         )

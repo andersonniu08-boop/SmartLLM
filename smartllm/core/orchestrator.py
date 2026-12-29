@@ -1,4 +1,4 @@
-"""Anytime AB-MCTS control loop orchestrator (Slice 5 stub)."""
+"""Anytime AB-MCTS control loop orchestrator (Part 2 / Slice 5 stub)."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ class Orchestrator:
         self._router = router
         self._embeddings = embeddings
         self._selector = selector or ABMCTSSelector(
-            stagnation_prune_threshold=config.budget.stagnation_prune_threshold
+            stagnation_prune_threshold=config.session.stagnation_window_k
         )
         self._probe_verifier = probe_verifier
         self._arbiter = arbiter
@@ -46,7 +46,4 @@ class Orchestrator:
 
     async def run(self, task: TaskSpec) -> RunResult:
         """Execute the interruptible anytime AB-MCTS loop for `task` (Slice 5 stub)."""
-        raise NotImplementedError(
-            "Slice 5: implement Planner triage, AB-MCTS select/expand/verify/backprop loop, "
-            "failure-ledger upsert, and stagnation/escalation guardrails."
-        )
+        raise NotImplementedError("Part 2 / Slice 5: implement resumable AB-MCTS orchestrator.")

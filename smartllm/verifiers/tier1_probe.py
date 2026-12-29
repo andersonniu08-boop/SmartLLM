@@ -37,5 +37,5 @@ class ProbeVerifier:
         max_probes: int = 3,
     ) -> list[ProbeEvidence]:
         raise NotImplementedError(
-            "Slice 4: run synthesized probes across isolated candidate envs and collect ProbeEvidence."
+            "Slice 4: run probes across isolated candidate envs and collect ProbeEvidence."
         )

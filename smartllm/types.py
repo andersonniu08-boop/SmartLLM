@@ -1,16 +1,38 @@
-"""Core domain-agnostic data contracts for SmartLLM."""
+"""Core domain-agnostic data contracts for SmartLLM (v0.2).
+
+Frozen public interface for Stage 1 — Part 1 (Slices 1-3).
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 from uuid import UUID, uuid4
 
 
+class EconomicMode(StrEnum):
+    """Dual operating regimes governing concurrency, caching, and caps."""
+
+    METERED_API = "metered_api"
+    OVERNIGHT_LOCAL = "overnight_local"
+
+
+class SessionStatus(StrEnum):
+    """Lifecycle states of a persistent, resumable SmartLLM session."""
+
+    RUNNING = "running"
+    PAUSED_USER = "paused_user"
+    PAUSED_STAGNATION = "paused_stagnation"
+    PAUSED_BUDGET = "paused_budget"
+    SOLVED = "solved"
+    STOPPED = "stopped"
+    FAILED = "failed"
+
+
 class EffortLevel(StrEnum):
-    """Reasoning effort tiers mapped onto provider controls (e.g. Gemini thinking_level)."""
+    """Reasoning effort tiers mapped onto provider controls."""
 
     MINIMAL = "minimal"
     LOW = "low"
@@ -18,8 +40,18 @@ class EffortLevel(StrEnum):
     HIGH = "high"
 
 
+class RoleSlot(StrEnum):
+    """Five pluggable model role slots configured in smartllm.toml."""
+
+    WORKER_MODEL = "worker_model"
+    CRITIC_MODEL = "critic_model"
+    PROBE_MODEL = "probe_model"
+    COMPRESSOR_MODEL = "compressor_model"
+    ESCALATE_MODEL = "escalate_model"
+
+
 class Role(StrEnum):
-    """Specialized model roles routed by breadth vs. precision requirements."""
+    """Logical orchestrator roles mapped onto the five pluggable RoleSlots."""
 
     PLANNER = "planner"
     EXPANDER = "expander"
@@ -27,6 +59,16 @@ class Role(StrEnum):
     COMPRESSOR = "compressor"
     PROBE_SYNTHESIZER = "probe_synthesizer"
     CRITIC = "critic"
+
+
+ROLE_TO_SLOT: dict[Role, RoleSlot] = {
+    Role.PLANNER: RoleSlot.CRITIC_MODEL,
+    Role.EXPANDER: RoleSlot.WORKER_MODEL,
+    Role.ESCALATION_WORKER: RoleSlot.ESCALATE_MODEL,
+    Role.COMPRESSOR: RoleSlot.COMPRESSOR_MODEL,
+    Role.PROBE_SYNTHESIZER: RoleSlot.PROBE_MODEL,
+    Role.CRITIC: RoleSlot.CRITIC_MODEL,
+}
 
 
 class DifficultyTier(StrEnum):
@@ -73,6 +115,16 @@ STAGE_ORDER: dict[VerificationStage, int] = {
 
 
 @dataclass(frozen=True, slots=True)
+class RubricCriterion:
+    """User-confirmed pass/fail criterion for open-ended / non-verifiable tasks."""
+
+    criterion_id: str
+    description: str
+    required: bool = True
+    verification_source: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class TaskSpec:
     """Domain-agnostic description of a problem for SmartLLM to solve."""
 
@@ -83,6 +135,7 @@ class TaskSpec:
     base_ref: str = "HEAD"
     verify_commands: tuple[str, ...] = ()
     protected_paths: tuple[str, ...] = ()
+    rubric_criteria: tuple[RubricCriterion, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -117,6 +170,20 @@ class ModelOutput:
 
 
 @dataclass(frozen=True, slots=True)
+class DiffStat:
+    """Structured summary of lines and files touched by a candidate transition."""
+
+    files_changed: int = 0
+    insertions: int = 0
+    deletions: int = 0
+    changed_paths: tuple[str, ...] = ()
+
+    @property
+    def diff_lines(self) -> int:
+        return self.insertions + self.deletions
+
+
+@dataclass(frozen=True, slots=True)
 class GroundingSignal:
     """Graded Tier 0 deterministic verification result."""
 
@@ -128,7 +195,9 @@ class GroundingSignal:
     error_signature: str = ""
     error_excerpt: str = ""
     diff_lines: int = 0
+    diff_stat: DiffStat | None = None
     protected_path_violation: bool = False
+    timed_out: bool = False
     command_outputs: dict[str, str] = field(default_factory=dict)
 
     def rank_key(self) -> tuple[bool, int, float, int, int]:
@@ -149,7 +218,9 @@ class ProbeInput:
     probe_id: str
     description: str
     payload: str
+    command: str = ""
     expected_behavior: str = ""
+    timeout_seconds: float = 30.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,11 +237,7 @@ class ProbeResult:
 
 @dataclass(frozen=True, slots=True)
 class ProbeEvidence:
-    """Execution evidence comparing two or more candidates on a distinguishing probe.
-
-    Fed into the Tier 2 GenRM Arbiter rather than used as a hard automatic filter,
-    preventing buggy LLM-generated assertions from rejecting valid candidates.
-    """
+    """Execution evidence comparing surviving candidates on a distinguishing probe."""
 
     probe: ProbeInput
     results: tuple[ProbeResult, ...]
@@ -214,7 +281,7 @@ class NodePosterior:
 class SearchNode:
     """Persistent node in the externalized search tree."""
 
-    run_id: UUID
+    session_id: UUID
     state_ref: StateRef
     node_id: UUID = field(default_factory=uuid4)
     parent_id: UUID | None = None
@@ -226,18 +293,56 @@ class SearchNode:
     visit_count: int = 0
     stagnation_count: int = 0
     distilled_summary: str = ""
-    diff_stat: str = ""
+    diff_stat: DiffStat = field(default_factory=DiffStat)
     grounding: GroundingSignal | None = None
     critic_score: float | None = None
     tokens_spent: int = 0
-    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass(slots=True)
+class SessionRecord:
+    """First-class persistent, resumable SmartLLM search session."""
+
+    task_spec: TaskSpec
+    mode: EconomicMode = EconomicMode.METERED_API
+    session_id: UUID = field(default_factory=uuid4)
+    status: SessionStatus = SessionStatus.RUNNING
+    rubric_criteria: tuple[RubricCriterion, ...] = ()
+    difficulty_tier: DifficultyTier | None = None
+    max_usd_budget: float = 2.0
+    max_total_tokens: int = 500_000
+    max_wall_clock_minutes: float = 60.0
+    max_iterations: int = 40
+    stagnation_window_k: int = 3
+    pause_requested: bool = False
+    best_node_id: UUID | None = None
+    stop_reason: str | None = None
+    spent_tokens: int = 0
+    spent_thought_tokens: int = 0
+    spent_usd: float = 0.0
+    active_compute_seconds: float = 0.0
+    iterations_completed: int = 0
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass(frozen=True, slots=True)
+class SessionHint:
+    """Timestamped human steering guidance injected into subsequent prompts."""
+
+    session_id: UUID
+    guidance: str
+    hint_id: UUID = field(default_factory=uuid4)
+    node_id: UUID | None = None
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 @dataclass(frozen=True, slots=True)
 class FailureLesson:
     """Normalized dead-end entry stored in the pgvector Failure Ledger."""
 
-    run_id: UUID
+    session_id: UUID
     domain: str
     hypothesis: str
     error_signature: str
@@ -245,18 +350,20 @@ class FailureLesson:
     embedding_model: str
     embedding: tuple[float, ...] = ()
     lesson_id: UUID = field(default_factory=uuid4)
-    node_id: UUID | None = None
-    hit_count: int = 1
+    occurrence_count: int = 1
+    node_ids: tuple[UUID, ...] = ()
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 @dataclass(frozen=True, slots=True)
 class UsageRecord:
     """Fine-grained token and cost accounting (explicitly tracking hidden thought tokens)."""
 
+    role_slot: RoleSlot
     role: Role
     provider: str
     model: str
-    effort_level: EffortLevel
+    effort_level: EffortLevel | None = None
     input_tokens: int = 0
     output_tokens: int = 0
     thought_tokens: int = 0
@@ -271,21 +378,22 @@ class UsageRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class RunEvent:
-    """Structured lifecycle event written to JSONL/DB for CLI telemetry & Stage 2 UI/MCP."""
+class SessionEvent:
+    """Structured lifecycle event written to Postgres/JSONL for telemetry and Stage 2 UI."""
 
-    run_id: UUID
+    session_id: UUID
     event_type: str
     payload: dict[str, Any] = field(default_factory=dict)
     node_id: UUID | None = None
-    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    seq_id: int | None = None
+    timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 @dataclass(frozen=True, slots=True)
 class RunResult:
-    """Final outcome of an anytime SmartLLM search run."""
+    """Final outcome of an anytime SmartLLM session."""
 
-    run_id: UUID
+    session_id: UUID
     task_id: str
     solved: bool
     stop_reason: str
@@ -294,5 +402,5 @@ class RunResult:
     total_tokens: int
     thought_tokens: int
     total_usd: float
-    wall_clock_seconds: float
+    active_compute_seconds: float
     oracle_solved: bool = False
