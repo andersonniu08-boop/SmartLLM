@@ -8,7 +8,7 @@ from smartllm.core.budget import (
     IterationSignal,
     StagnationCircuitBreaker,
 )
-from smartllm.core.orchestrator import Orchestrator
+from smartllm.core.orchestrator import Orchestrator, RubricRequiredError
 from smartllm.core.router import (
     DEFAULT_STRATEGY_TEMPLATES,
     EffortRouter,
@@ -27,6 +27,7 @@ __all__ = [
     "EscalationBlockedError",
     "IterationSignal",
     "Orchestrator",
+    "RubricRequiredError",
     "SelectionDecision",
     "StagnationCircuitBreaker",
     "StrategyTemplate",

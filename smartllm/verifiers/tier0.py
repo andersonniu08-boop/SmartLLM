@@ -31,6 +31,15 @@ class Tier0Ranker:
         k: int = 3,
     ) -> list[tuple[SearchNode, GroundingSignal]]:
         """Select top-k non-violating partial failures to forward to the High Critic."""
+        if k <= 0:
+            return []
         eligible = [item for item in failing if not item[1].protected_path_violation]
         eligible.sort(key=lambda item: item[1].rank_key(), reverse=True)
         return eligible[:k]
+
+    @staticmethod
+    def deduplicate_by_error_signature(
+        failing: list[tuple[SearchNode, GroundingSignal]],
+    ) -> list[tuple[SearchNode, GroundingSignal]]:
+        """Keep the highest-ranked candidate per distinct non-empty error_signature."""
+        raise NotImplementedError("Slice 4: deduplicate failing candidates by error_signature.")

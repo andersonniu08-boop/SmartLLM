@@ -1,203 +1,161 @@
-# SPEC: SmartLLM Stage 1 — Part 1 (Slices 1–3)
+# SPEC: SmartLLM Stage 1 — Part 2 (Slices 4–5: AB-MCTS, Tiered Verifiers, Orchestrator, Steering CLI, Telemetry & Eval Harness)
 
 > **Audience**: Shared contract for `@architect`, `@implementer`, blind `@tester`, and read-only `@reviewer`.
-> Blind `@tester` will author edge-case, gate, live smoke, and post-merge integration tests strictly from this document and the files listed in `public_interfaces`.
+> Blind `@tester` will author edge-case and post-merge integration tests strictly from this document and the files listed in `public_interfaces`.
 
 ---
 
 ## 1. Goal & Scope
 
-- **Problem**: Implement the foundational storage, model-agnostic provider/routing/budget engine, and `code_git` execution sandbox for SmartLLM v0.2 so everyday users get unbounded, resumable, crash-safe test-time compute across cloud BYOK or local models.
-- **Goals (Part 1 — Slices 1–3 only)**:
-  - **Slice 1 (`slice-1-storage`)**: Async PostgreSQL 17 + `pgvector` persistence (`migrations/001_initial_schema.sql`, `smartllm/memory/postgres.py`) with idempotent migrations, parameterized `vector(D)` dimension stored in `schema_meta`, crash-safe atomic step checkpointing, recursive subtree pruning, separated `GEN`/`CONT` Beta posteriors, cross-process `pause_requested`, session hints, cost/event ledgers, and HNSW cosine similarity retrieval over `failure_lessons`.
-  - **Slice 2 (`slice-2-providers-router-budget`)**: Pydantic v2 `smartllm.toml` loader + 3 presets (`smartllm/config.py`), stateless OpenAI-compatible and Google Gemini Interactions API `ModelClient`s + `EmbeddingClient`s (`smartllm/providers/*`), dual-mode (`metered_api` vs `overnight_local`) `EffortRouter` with orthogonal templates and byte-stable prompt prefixes (`smartllm/core/router.py`), and `BudgetController` + `StagnationCircuitBreaker` (`smartllm/core/budget.py`).
-  - **Slice 3 (`slice-3-code-git`)**: Real `CodeGitAdapter` (`smartllm/adapters/code_git.py`) with detached `refs/smartllm/<session_id>/<node_id>` snapshots, isolated `git worktree` lifecycle with guaranteed teardown, read-only `protected_paths` enforcement (pre-apply glob check + pre-verify SHA256 hash check), graded Tier 0 execution & error-signature normalization, and isolated `run_probe` execution.
-- **Non-Goals (Explicitly Deferred to Part 2 — Slices 4–5)**:
-  - Do **not** implement the full AB-MCTS search loop (`smartllm/core/orchestrator.py`), Tier 1/2 LLM verifiers (`smartllm/verifiers/*`), full CLI subcommands (`smartllm/interface/cli.py`), or benchmark runner (`smartllm/eval/harness.py`).
+- **Problem**: Part 1 (Slices 1–3, already implemented and verified on `main`) built Postgres + `pgvector` storage, unified role config / providers / dual-mode router / budget & circuit breaker, and `CodeGitAdapter`. Part 2 completes Stage 1 by implementing the search policy, tiered verifiers, resumable anytime orchestrator, human-readable live telemetry, full steering CLI, and dual-regime benchmark harness.
+- **Goals (Part 2 — Slices 4–5)**:
+  - **Slice 4 (`slice-4-abmcts-verifiers`)**:
+    - Complete `ABMCTSSelector` (`smartllm/core/ab_mcts.py`) with separated `GEN` vs `CONT` backpropagation and stagnation pruning selection.
+    - Complete `Tier0Ranker` (`smartllm/verifiers/tier0.py`), `ProbeVerifier` (`smartllm/verifiers/tier1_probe.py`), and `GenRMArbiter` (`smartllm/verifiers/tier2_genrm.py`).
+  - **Slice 5a (`slice-5a-telemetry`)**:
+    - Implement `TelemetrySnapshot`, `build_telemetry_snapshot`, and `render_telemetry` in `smartllm/interface/telemetry.py` matching `DESIGN.md` Section 4.
+  - **Slice 5 (`slice-5-orchestrator-cli-eval`)**:
+    - Complete resumable `Orchestrator` (`smartllm/core/orchestrator.py`) with Upfront Rubric Gate, Planner triage, AB-MCTS select/expand/verify/checkpoint loop, Failure Ledger retrieval & upsert, cross-process `pause_requested` checks, Diminishing-Returns Circuit Breaker auto-pause, and `resume(...)` with `--add-budget` / `--add-minutes` / `--widen` / `--escalate`.
+    - Complete headless steering CLI (`smartllm/interface/cli.py`: `init-db`, `start`, `status`, `pause`, `prune`, `hint`, `resume`).
+    - Complete dual-regime `BenchmarkHarness` (`smartllm/eval/harness.py`) supporting all 5 `BaselineKind`s and diagnostic split (`Oracle Pass@Tree` vs `Selected Pass@1`, circuit-breaker trips, USD-matched API & wall-clock-matched local modes).
+- **Non-Goals**:
+  - Do **not** modify Part 1 files (`migrations/`, `smartllm/memory/postgres.py`, `smartllm/config.py`, `smartllm/providers/*`, `smartllm/core/router.py`, `smartllm/core/budget.py`, `smartllm/adapters/code_git.py`).
+  - Do **not** build Stage 2 MCP server or web UI.
 
 ### Non-Negotiable Architectural Invariants
-1. **No Growing Chat Transcripts**: Every provider call in `smartllm/providers/` is stateless (`store=False` for `google-genai`) and built from bounded inputs with byte-stable `shared_prefix` ordering.
-2. **Strict Domain Isolation**: `smartllm/memory/` and `smartllm/core/` MUST NOT import `subprocess`, `git`, `docker`, or `pytest`. Only `smartllm/adapters/code_git.py` touches git and subprocess execution.
-3. **Immutable Detached Snapshots**: Every candidate in `code_git` commits to a detached ref (`refs/smartllm/<session_key>/<node_key>`) inside an isolated `git worktree`. Never mutate the host repo's `HEAD` or working tree; always tear down worktrees in `try/finally`.
-4. **Read-Only Evaluation Boundary**: Reject any candidate patch touching `TaskSpec.protected_paths` before Tier 0 execution, and verify protected-path SHA256 hashes remain byte-identical prior to running verification commands.
-5. **Separated `GEN` vs. `CONT` Posteriors**: `gen_alpha`/`gen_beta`/`gen_pulls` and `cont_alpha`/`cont_beta`/`cont_pulls` are stored and updated independently.
-6. **Full Token & Cost Accounting**: Normalize `input_tokens`, `output_tokens`, `thought_tokens` (`reasoning_tokens`), `cached_tokens`, `usd_cost`, and `latency_ms` on every response across all 5 role slots.
-7. **Crash-Safe Checkpointing & Cross-Process Pause Flag**: `checkpoint_step` commits all updates in one atomic Postgres transaction; `sessions.pause_requested` persists across connections/processes.
+1. **Strict Domain Isolation**: `smartllm/core/` and `smartllm/verifiers/` MUST NOT import `subprocess`, `git`, `docker`, or `pytest`. All git/sandbox execution goes strictly through `DomainAdapter`.
+2. **Tier 1 Probes Are Arbiter Evidence, Never Hard Filters**: `ProbeVerifier.gather_evidence` returns `list[ProbeEvidence]` passed to `GenRMArbiter.audit_passing_candidates`; a failing synthesized probe NEVER auto-rejects a Tier 0 passing candidate on its own.
+3. **Separated `GEN` vs `CONT` Attribution**: `backpropagate_path` updates `GEN` posterior on the expansion parent when `action == TreeAction.GEN`, and updates `CONT` posteriors on concrete refined children/ancestors without conflating sibling-generation variance with refinement depth.
+4. **Crash-Safe Checkpointing**: Every search iteration in `Orchestrator` commits via `store.checkpoint_step(StepCheckpoint(...))` and ALWAYS releases isolated environments in `try/finally: await adapter.release_env(env)`.
+5. **Upfront Rubric Gate**: When `not adapter.has_deterministic_tier0` and `not task.rubric_criteria`, `Orchestrator.run(task)` MUST raise `RubricRequiredError` before invoking any model or spending compute.
+6. **Zero Silent Escalation**: `Orchestrator` only invokes `Role.ESCALATION_WORKER` when explicitly enabled (e.g., `resume(..., escalate=True)`), respecting `EffortRouter`'s escalation guard.
 
 ---
 
 ## 2. Public Interfaces & Contracts
 
 ### Frozen `public_interfaces` (Read-Only to `@implementer`)
-
-1. **`smartllm/types.py`**: Core enums (`EconomicMode`, `SessionStatus`, `EffortLevel`, `RoleSlot`, `Role`, `ROLE_TO_SLOT`, `DifficultyTier`, `NodeStatus`, `ActionOrigin`, `VerificationStage`, `STAGE_ORDER`) and dataclasses (`RubricCriterion`, `TaskSpec`, `StateRef`, `EnvHandle`, `ModelOutput`, `DiffStat`, `GroundingSignal`, `ProbeInput`, `ProbeResult`, `ProbeEvidence`, `NodePosterior`, `SearchNode`, `SessionRecord`, `SessionHint`, `FailureLesson`, `UsageRecord`, `SessionEvent`, `RunResult`).
-2. **`smartllm/memory/models.py`**: `StorageError`, `SchemaDimensionMismatchError`, `SessionNotFoundError`, `NodeNotFoundError`, `SessionCaps`, `FailureLessonMatch`, `StepCheckpoint`.
-3. **`smartllm/memory/store.py`**: `SearchStore` and `FailureLedger` `Protocol`s.
-4. **`smartllm/providers/base.py`**: `EmbeddingTask`, `ProviderError`, `RateLimitError`, `ModelPricing`, `ModelRequest`, `ModelResponse`, `ModelClient`, `EmbeddingClient`.
-5. **`smartllm/adapters/base.py`**: `ProtectedPathViolationError`, `DomainAdapter` `Protocol`.
-
-Shared test fakes committed in baseline: `tests/fakes.py` (`MockModelClient`, `MockEmbeddingClient`, `deterministic_embedding`).
+1. `smartllm/types.py`
+2. `smartllm/memory/models.py`
+3. `smartllm/memory/store.py`
+4. `smartllm/providers/base.py`
+5. `smartllm/adapters/base.py`
+6. `smartllm/interface/events.py`
 
 ---
 
-### Slice 1 Contract: `migrations/001_initial_schema.sql` & `smartllm/memory/postgres.py`
+### Slice 4 Contract (`slice-4-abmcts-verifiers`)
 
-- **Schema (`migrations/001_initial_schema.sql`)**:
-  - Uses placeholder `{{EMBEDDING_DIM}}` (substituted only with a validated positive integer `D`, default `1536`).
-  - Enables `CREATE EXTENSION IF NOT EXISTS vector;` and `CREATE EXTENSION IF NOT EXISTS pgcrypto;`.
-  - Creates tables with `IF NOT EXISTS`:
-    - `schema_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)` — persists `('embedding_dim', '<D>')`.
-    - `sessions` — `session_id UUID PRIMARY KEY`, `task_id TEXT NOT NULL`, `domain TEXT NOT NULL`, `task_spec_json JSONB NOT NULL`, `rubric_json JSONB NOT NULL DEFAULT '[]'::jsonb`, `mode TEXT NOT NULL CHECK (mode IN ('metered_api', 'overnight_local'))`, `difficulty_tier TEXT`, `status TEXT NOT NULL CHECK (status IN ('running', 'paused_user', 'paused_stagnation', 'paused_budget', 'solved', 'stopped', 'failed'))`, `pause_requested BOOLEAN NOT NULL DEFAULT FALSE`, `stop_reason TEXT`, `best_node_id UUID`, `max_usd_budget DOUBLE PRECISION NOT NULL`, `max_total_tokens BIGINT NOT NULL`, `max_wall_clock_minutes DOUBLE PRECISION NOT NULL`, `max_iterations INTEGER NOT NULL`, `stagnation_window_k INTEGER NOT NULL`, `spent_tokens BIGINT NOT NULL DEFAULT 0`, `spent_thought_tokens BIGINT NOT NULL DEFAULT 0`, `spent_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0`, `active_compute_seconds DOUBLE PRECISION NOT NULL DEFAULT 0.0`, `iterations_completed INTEGER NOT NULL DEFAULT 0`, `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`, `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
-    - `search_nodes` — `node_id UUID PRIMARY KEY`, `session_id UUID NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE`, `parent_id UUID REFERENCES search_nodes(node_id) ON DELETE CASCADE`, `depth INTEGER NOT NULL DEFAULT 0`, `state_ref TEXT NOT NULL`, `state_meta_json JSONB NOT NULL DEFAULT '{}'::jsonb`, `hypothesis TEXT NOT NULL DEFAULT ''`, `strategy_tag TEXT NOT NULL DEFAULT 'root'`, `action_origin TEXT NOT NULL DEFAULT 'root'`, `status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'verified', 'pruned', 'dead_end'))`, `visit_count INTEGER NOT NULL DEFAULT 0`, `stagnation_count INTEGER NOT NULL DEFAULT 0`, `distilled_summary TEXT NOT NULL DEFAULT ''`, `diff_stat_json JSONB NOT NULL DEFAULT '{}'::jsonb`, `grounding_json JSONB`, `critic_score DOUBLE PRECISION`, `tokens_spent BIGINT NOT NULL DEFAULT 0`, `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
-    - `node_posteriors` — `node_id UUID PRIMARY KEY REFERENCES search_nodes(node_id) ON DELETE CASCADE`, `gen_alpha DOUBLE PRECISION NOT NULL DEFAULT 1.0`, `gen_beta DOUBLE PRECISION NOT NULL DEFAULT 1.0`, `gen_pulls INTEGER NOT NULL DEFAULT 0`, `cont_alpha DOUBLE PRECISION NOT NULL DEFAULT 1.0`, `cont_beta DOUBLE PRECISION NOT NULL DEFAULT 1.0`, `cont_pulls INTEGER NOT NULL DEFAULT 0`, `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
-    - `failure_lessons` — `lesson_id UUID PRIMARY KEY`, `session_id UUID NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE`, `domain TEXT NOT NULL`, `hypothesis TEXT NOT NULL`, `error_signature TEXT NOT NULL`, `root_cause_lesson TEXT NOT NULL`, `embedding_model TEXT NOT NULL`, `embedding vector({{EMBEDDING_DIM}}) NOT NULL`, `occurrence_count INTEGER NOT NULL DEFAULT 1`, `node_ids UUID[] NOT NULL DEFAULT '{}'::uuid[]`, `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`, `UNIQUE (session_id, error_signature)`. Plus HNSW cosine index `USING hnsw (embedding vector_cosine_ops)`.
-    - `session_hints` — `hint_id UUID PRIMARY KEY`, `session_id UUID NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE`, `node_id UUID REFERENCES search_nodes(node_id) ON DELETE SET NULL`, `guidance TEXT NOT NULL`, `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
-    - `cost_ledger` — `entry_id UUID PRIMARY KEY DEFAULT gen_random_uuid()`, `session_id UUID NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE`, `node_id UUID REFERENCES search_nodes(node_id) ON DELETE SET NULL`, `role_slot TEXT NOT NULL`, `role TEXT NOT NULL`, `provider TEXT NOT NULL`, `model TEXT NOT NULL`, `effort_level TEXT`, `input_tokens INTEGER NOT NULL DEFAULT 0`, `output_tokens INTEGER NOT NULL DEFAULT 0`, `thought_tokens INTEGER NOT NULL DEFAULT 0`, `cached_tokens INTEGER NOT NULL DEFAULT 0`, `total_tokens INTEGER NOT NULL DEFAULT 0`, `usd_cost DOUBLE PRECISION NOT NULL DEFAULT 0.0`, `latency_ms INTEGER NOT NULL DEFAULT 0`, `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
-    - `session_events` — `seq_id BIGSERIAL PRIMARY KEY`, `session_id UUID NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE`, `node_id UUID REFERENCES search_nodes(node_id) ON DELETE SET NULL`, `event_type TEXT NOT NULL`, `payload_json JSONB NOT NULL DEFAULT '{}'::jsonb`, `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
+#### `smartllm/core/ab_mcts.py`
+- `ABMCTSSelector`:
+  - `should_prune(node) -> bool`: True iff `node.status is NodeStatus.OPEN and node.stagnation_count >= threshold`.
+  - `prune_candidates(nodes) -> list[UUID]`: returns `node_id`s matching `should_prune`.
+  - `select(root_id, nodes, posteriors, children_by_parent) -> SelectionDecision`:
+    - Raises `KeyError` if `root_id not in nodes`.
+    - Traverses from `root_id` skipping non-`OPEN` children (`PRUNED`, `DEAD_END`, `VERIFIED`).
+    - Samples `gen_draw ~ Beta(gen_alpha, gen_beta)` vs each open child's `cont_draw ~ Beta(cont_alpha, cont_beta)`.
+    - Returns `SelectionDecision(action=TreeAction.GEN, target_node_id=current_id, ...)` when no open children exist or `gen_draw >= best_child_draw`; otherwise descends and returns `CONT` at an open leaf child.
+  - `backpropagate_path(path, action, reward, posteriors) -> list[tuple[UUID, str]]`:
+    - Validates `math.isfinite(reward)` (raises `ValueError` if NaN/inf); clamps `reward` to `[0.0, 1.0]`.
+    - If `path` is empty, returns `[]`.
+    - Creates missing `NodePosterior(node_id=nid)` entries in `posteriors` if absent.
+    - When `action == TreeAction.GEN`: updates `gen` posterior (`update_gen(reward)`) on `path[-1]` (the node where siblings were spawned), and updates `cont` posterior (`update_cont(reward)`) on every ancestor `path[:-1]` (since descending through those ancestors led to this reward).
+    - When `action == TreeAction.CONT`: updates `cont` posterior (`update_cont(reward)`) on `path[-1]` and every ancestor `path[:-1]`.
+    - Returns ordered list of `(node_id, "gen" | "cont")` updates performed.
 
-- **`PostgresSearchStore` Behavioral Contract**:
-  - Uses `psycopg_pool.AsyncConnectionPool` with `configure` callback registering `pgvector.psycopg.register_vector_async` on each connection (after `CREATE EXTENSION IF NOT EXISTS vector` exists, or registers gracefully on first query if extension wasn't yet installed before `init_schema`).
-  - `init_schema(migration_path=DEFAULT_MIGRATION_PATH, *, embedding_dim=None)`:
-    - Uses `dim = embedding_dim or self._embedding_dim`; validates `dim > 0`.
-    - Checks if `schema_meta` already has `embedding_dim`: if present and `int(existing) != dim`, raises `SchemaDimensionMismatchError(expected_dim=dim, actual_dim=int(existing))`.
-    - Executes migration idempotently and upserts `schema_meta('embedding_dim', str(dim))`, then ensures pgvector types are registered on the pool.
-  - `create_session` / `get_session` / `update_session_status` / `extend_session_budget`:
-    - `get_session` returns `None` if absent; `update_session_status` and `extend_session_budget` raise `SessionNotFoundError` if absent.
-    - `extend_session_budget` rejects negative deltas with `ValueError`; increments caps and clears `pause_requested` when `clear_pause_requested=True`.
-  - `set_pause_requested(session_id, requested)` / `is_pause_requested(session_id)`:
-    - Raises `SessionNotFoundError` if `session_id` does not exist. Persists across separate connections/store instances.
-  - `add_node(node)`:
-    - Atomically inserts into `search_nodes` AND initializes `node_posteriors(node_id)` with `(1.0, 1.0, 0, 1.0, 1.0, 0)`.
-  - `prune_subtree(node_id)`:
-    - Raises `NodeNotFoundError` if `node_id` does not exist.
-    - Uses `WITH RECURSIVE` CTE to mark `node_id` and all descendants `status = 'pruned'` and returns all pruned `UUID`s.
-  - `update_gen_posterior(node_id, reward)` / `update_cont_posterior(node_id, reward)`:
-    - Raises `NodeNotFoundError` if `node_id` does not exist.
-    - Clamps `reward` to `[0.0, 1.0]`.
-    - `update_gen_posterior` modifies ONLY `gen_alpha`, `gen_beta`, `gen_pulls`; `update_cont_posterior` modifies ONLY `cont_alpha`, `cont_beta`, `cont_pulls`.
-  - `checkpoint_step(checkpoint: StepCheckpoint) -> SessionRecord`:
-    - Executes ALL mutations inside a single DB transaction:
-      1. Verifies `checkpoint.session_id` exists (else raises `SessionNotFoundError`).
-      2. If `checkpoint.node is not None`, inserts node + default posterior if not already present.
-      3. Updates `search_nodes` fields (`status`, `grounding_json`, `critic_score`, `distilled_summary`, `stagnation_count`, `visit_count = visit_count + visit_count_delta`, `tokens_spent = tokens_spent + node_tokens_delta`). Raises `NodeNotFoundError` if `checkpoint.node_id` does not exist.
-      4. If `checkpoint.posterior_action` and `checkpoint.posterior_reward is not None`, updates `gen` or `cont` posterior on `checkpoint.posterior_target_node_id or checkpoint.node_id`.
-      5. Inserts each `UsageRecord` in `checkpoint.usage_records` into `cost_ledger`.
-      6. Upserts each `FailureLesson` in `checkpoint.failure_lessons` into `failure_lessons` (validating vector length == `self._embedding_dim`).
-      7. Appends each `SessionEvent` in `checkpoint.events` into `session_events`.
-      8. Updates `sessions` totals (`spent_tokens`, `spent_thought_tokens`, `spent_usd`, `active_compute_seconds`, `iterations_completed`, `best_node_id` if provided, `updated_at = NOW()`).
-    - **Atomicity Invariant**: If ANY step fails (e.g., invalid `posterior_target_node_id` or bad embedding dimension), Postgres rolls back the ENTIRE transaction leaving zero partial rows or incremented totals.
-  - `upsert_lesson(lesson)` / `query_similar(session_id, domain, query_embedding, top_k=5)`:
-    - Validates `len(embedding) == self._embedding_dim` (raises `ValueError` otherwise).
-    - On `(session_id, error_signature)` conflict: increments `occurrence_count = failure_lessons.occurrence_count + EXCLUDED.occurrence_count`, merges deduplicated `node_ids`, updates `root_cause_lesson` and `embedding`.
-    - `query_similar` returns up to `top_k` `FailureLessonMatch` ordered by ascending cosine distance (`embedding <=> query_vector`), filtered strictly to `session_id` and `domain`.
+#### `smartllm/verifiers/tier0.py`
+- `Tier0Ranker`:
+  - `partition_passing(candidates)`: splits into `(passing, failing)` where passing requires `signal.passed_all and not signal.protected_path_violation`, both sorted descending by `signal.rank_key()`.
+  - `top_k_for_critic(failing, *, k=3)`: filters out `protected_path_violation`, sorts descending by `signal.rank_key()`, returns top `k` (returns `[]` if `k <= 0`).
+  - `deduplicate_by_error_signature(failing)`: keeps the highest-ranked candidate per distinct non-empty `error_signature` (preserving candidates with empty `error_signature`) sorted descending by `rank_key()`.
 
----
+#### `smartllm/verifiers/tier1_probe.py`
+- `ProbeVerifier(router: EffortRouter, adapter: DomainAdapter)`:
+  - `last_usage: list[UsageRecord]` records all `UsageRecord`s from the most recent `synthesize_probes` / `gather_evidence` call.
+  - `synthesize_probes(task_prompt, candidates, *, max_probes=3, shared_prefix="") -> list[ProbeInput]`:
+    - If `max_probes <= 0` or `len(candidates) < 2`: returns `[]` without calling the model.
+    - Prompts `Role.PROBE_SYNTHESIZER` via `router.invoke(...)` passing candidate hypotheses/summaries and requesting a JSON array of probes (`probe_id`, `description`, `payload`, optional `command`, optional `expected_behavior`).
+    - Parses raw JSON or fenced ` ```json ... ``` ` blocks resiliently; falls back to `[]` if malformed (never crashes on noisy model text). Truncates to `max_probes`.
+  - `gather_evidence(task_prompt, candidates, *, max_probes=3, shared_prefix="") -> list[ProbeEvidence]`:
+    - Calls `synthesize_probes(...)`; if no probes returned, returns `[]`.
+    - For each candidate, calls `env = await adapter.isolate_env(candidate.state_ref)` inside `try/finally: await adapter.release_env(env)` and runs each probe via `adapter.run_probe(env, candidate.state_ref, probe)`.
+    - For each probe, constructs `ProbeEvidence(probe=probe, results=tuple(results), outputs_diverge=...)` where `outputs_diverge` is `True` iff at least two candidates differ in `(exit_code, stdout.strip(), stderr.strip(), timed_out)`.
+    - NEVER filters out candidates; returns all collected `ProbeEvidence`.
 
-### Slice 2 Contract: `config.py`, `providers/*`, `core/router.py`, `core/budget.py`
-
-- **`smartllm/config.py`**:
-  - `load_config(path)`: reads TOML via `tomllib`, validates into `SmartLLMConfig`. Raises `FileNotFoundError` if missing, `pydantic.ValidationError` on invalid schema.
-  - `preset_config(name)`: returns fully populated `SmartLLMConfig` for `"flash_effort_split"`, `"hybrid_frontier_byok"`, `"overnight_local"`:
-    - `flash_effort_split`: `mode=METERED_API`, `worker_model` (`gemini-helium`, `effort=low`, `supports_temperature_with_thinking=False`), `critic_model`/`probe_model` (`gemini-helium`, `effort=high`, `supports_temperature_with_thinking=False`), `compressor_model` (`gemini-3.5-flash-lite`, `effort=minimal`, `supports_temperature_with_thinking=False`), `escalate_model` (`gemini-4-neon`, `effort=high`, `supports_temperature_with_thinking=False`).
-    - `hybrid_frontier_byok`: `mode=METERED_API`, fast worker + frontier critic/probe/escalate across configurable endpoints.
-    - `overnight_local`: `mode=OVERNIGHT_LOCAL`, OpenAI-compatible `base_url` (`http://localhost:11434/v1`), `concurrency.max_concurrency=1`, `max_usd_budget=0.0`, `max_wall_clock_minutes=480.0`, local embeddings (`dimensions=768`).
-  - `SmartLLMConfig.effective_max_concurrency()`: returns `min(self.concurrency.max_concurrency, 2)` in `OVERNIGHT_LOCAL` mode; `self.concurrency.max_concurrency` in `METERED_API` mode.
-
-- **`smartllm/providers/openai_compat.py` (`OpenAICompatModelClient`)**:
-  - Stateless single-turn chat completions call (`messages=[optional system, user(request.assembled_prompt())]`).
-  - Omits `temperature` from request kwargs whenever `request.temperature is None` OR (`not self._supports_temperature_with_thinking` and `request.effort is not None`).
-  - Includes `reasoning_effort=request.effort.value` when `request.effort is not None`, `seed` when set, `max_tokens=request.max_output_tokens`.
-  - Extracts `reasoning_content` from response message (`getattr(msg, "reasoning_content", None)` or `model_extra` dict).
-  - Extracts `usage`: `input_tokens = prompt_tokens`, `output_tokens = completion_tokens`, `thought_tokens = completion_tokens_details.reasoning_tokens` (0 if absent), `cached_tokens = prompt_tokens_details.cached_tokens` (0 if absent), `usd_cost` via `ModelPricing`, `latency_ms >= 0`.
-  - Maps HTTP 429 / `openai.RateLimitError` to `smartllm.providers.base.RateLimitError` preserving `retry_after_seconds` from headers if available.
-
-- **`smartllm/providers/google_genai.py` (`GoogleGenAIModelClient` & `resolve_gemini_thinking_level`)**:
-  - `resolve_gemini_thinking_level(model, effort)`: returns `"low"` if `effort is EffortLevel.MINIMAL` and `"flash-lite"` not in `model.lower()`, else `effort.value`.
-  - Calls `client.interactions.create(model=request.model, input=request.assembled_prompt(), store=False, ...)` (via `asyncio.to_thread` for sync SDK client, or `await` if async/coro).
-  - Builds `generation_config`: sets `thinking_level` when `request.effort is not None`, `max_output_tokens`, optional `seed`; **omits `temperature`** whenever `request.effort is not None` (deprecated on Gemini thinking models).
-  - Extracts `usage`: `total_input_tokens`, `total_output_tokens`, `total_thought_tokens`, `total_cached_tokens` (defaulting `None` to `0`), computes `usd_cost` via `ModelPricing`, records `latency_ms >= 0`.
-  - Extracts text from `interaction.output_text` (or falls back to concatenating `model_output` text steps), and optional thought summary into `reasoning_content`.
-  - Maps 429 / `RESOURCE_EXHAUSTED` errors to `RateLimitError`.
-
-- **`smartllm/providers/embeddings.py`**:
-  - `l2_normalize(vector)`: returns unit-norm `tuple[float, ...]` (zeros tuple if norm == 0.0; empty tuple if empty).
-  - `GoogleGenAIEmbeddingClient.embed(text, task)`: calls `embed_content(model=..., contents=text, config=...)` with `output_dimensionality=self.dimensions` and task mapping (`RETRIEVAL_DOCUMENT` vs `RETRIEVAL_QUERY` for `gemini-embedding-001`), returns L2-normalized tuple of length `self.dimensions`.
-  - `OpenAICompatEmbeddingClient.embed(text, task)`: calls `embeddings.create(model=..., input=text, dimensions=...)` (omitting `dimensions` if server rejects or passing when supported), returns L2-normalized tuple of length `self.dimensions`.
-
-- **`smartllm/core/router.py` (`EffortRouter`, `build_stable_prompt_prefix`)**:
-  - `build_stable_prompt_prefix(task, hints)`: deterministic byte-stable string combining `task_id`, `domain`, `prompt`, sorted `rubric_criteria`, sorted `protected_paths`, and `hints` sorted by `(created_at, str(hint_id))`. Identical inputs MUST yield byte-identical output.
-  - `build_request(role, prompt, ..., allow_escalation=False)`:
-    - Maps `role` → `RoleSlot` via `ROLE_TO_SLOT`, looks up `RoleModelConfig`.
-    - For `Role.ESCALATION_WORKER`: raises `EscalationBlockedError` if `not allow_escalation` OR (when `budget_controller` is attached and `config.session.mode == EconomicMode.METERED_API` and `not budget_controller.has_escalation_headroom()`).
-    - Drops `temperature` on `ModelRequest` if `not role_cfg.supports_temperature_with_thinking` and `role_cfg.reasoning_effort is not None`.
-  - `build_gen_requests(task, node_context, *, branch_width, failure_lessons=(), hints=(), node_id=None)`:
-    - Returns `branch_width` `ModelRequest`s (raises `ValueError` if `branch_width <= 0`).
-    - Every request shares the **exact byte-identical `shared_prefix`** from `build_stable_prompt_prefix(task, hints)`.
-    - Cycles through `DEFAULT_STRATEGY_TEMPLATES` (`minimal_fix`, `structural_refactor`, `alternative_algorithm`, `defensive_guard`) and rotates distinct subsets of `failure_lessons` across siblings so prompts diverge cleanly.
-  - `invoke(...)` & `fan_out(requests)`:
-    - Concurrency bounded by `asyncio.Semaphore(self.effective_concurrency())`.
-    - Retries `RateLimitError` up to `config.concurrency.max_retries` times using `sleep_fn(delay)` where `delay = err.retry_after_seconds if err.retry_after_seconds is not None else min(base * (2 ** attempt), max_backoff)`. Re-raises `RateLimitError` if retries are exhausted.
-    - Records usage on `budget_controller` if attached.
-
-- **`smartllm/core/budget.py` (`BudgetController`, `StagnationCircuitBreaker`)**:
-  - `BudgetController`:
-    - `record_usage(usage)` adds `usage.total_tokens`, `usage.thought_tokens`, `usage.cached_tokens`, `usage.usd_cost`.
-    - `add_active_compute_seconds(seconds)` raises `ValueError` if `seconds < 0`; accumulates active compute time (excluding paused intervals).
-    - `extend_budget(...)` raises `ValueError` if any delta `< 0`; increases caps.
-    - `has_escalation_headroom(min_usd_headroom=0.05)`: returns `False` if `snapshot().exhausted`; in `METERED_API` mode with `max_usd_budget > 0`, also requires `(max_usd_budget - total_usd) >= min_usd_headroom`.
-    - `snapshot()` checks hard caps in deterministic priority order:
-      1. `usd_budget_exhausted`: `caps.max_usd_budget > 0 and total_usd >= caps.max_usd_budget`
-      2. `token_budget_exhausted`: `total_tokens >= caps.max_total_tokens`
-      3. `wall_clock_exhausted`: `active_compute_seconds >= caps.max_wall_clock_minutes * 60.0`
-      4. `max_iterations_reached`: `iterations >= caps.max_iterations`
-  - `StagnationCircuitBreaker`:
-    - Validates `window_k >= 1` and `epsilon >= 0.0` (raises `ValueError` otherwise).
-    - On `observe(signal)`:
-      - Tracks whether progress occurred:
-        1. `stage_improved`: `best_stage is None` or `STAGE_ORDER[signal.stage_reached] > STAGE_ORDER[best_stage]`, OR (`signal.stage_reached == best_stage` and `signal.passed_checks > best_passed_checks`).
-        2. `new_assertion_uncovered`: any non-empty `sig` in `signal.error_signatures` is not in `seen_error_signatures` **AND** (`best_stage is None` or `STAGE_ORDER[signal.stage_reached] >= STAGE_ORDER[best_stage]`).
-        3. `score_improved`: `signal.best_score > best_score + epsilon`.
-      - Updates high-water marks (`best_stage`, `best_passed_checks`, `best_score`) and records eligible `error_signatures` (at `stage_reached >= best_stage` before or after update).
-      - If ANY of (1), (2), (3) is True: `stagnant_iterations = 0`, `tripped = False`.
-      - Else: `stagnant_iterations += 1`, `tripped = stagnant_iterations >= window_k`.
-    - `reset()` sets `stagnant_iterations = 0` and `tripped = False` while keeping high-water marks.
+#### `smartllm/verifiers/tier2_genrm.py`
+- `GenRMArbiter(router: EffortRouter, *, group_size: int = 4)`:
+  - `audit_passing_candidates(task_prompt, candidates, probe_evidence=None, *, rubric_criteria=(), shared_prefix="") -> ArbiterDecision`:
+    - If `candidates` is empty: returns `ArbiterDecision(selected_node_id=None, accepted=False, rationale="No candidates provided.", reward_scores={})`.
+    - Runs grouped tournament elimination in rounds of size `self._group_size` (using `Role.CRITIC` via `router.invoke(...)`) until 1 finalist remains, passing rendered diffs, `GroundingSignal` summaries, `probe_evidence` (if any), and `rubric_criteria` (if any), explicitly instructing the Critic to reject reward-hacking/hardcoded shortcuts (`accepted: false`).
+    - Parses structured JSON response (`selected_node_id`, `accepted`, `rationale`, `scores: {node_id_str: float}`, optional `lessons`) with resilient fallback: if JSON is unparseable, falls back deterministically to the first (highest Tier 0 ranked) candidate with `accepted=True` and score `1.0`.
+    - Clamps all `reward_scores` to `[0.0, 1.0]` (ignoring non-finite values) and collects all `UsageRecord`s in `decision.usage_records`.
+  - `score_partial_failures(task_prompt, candidates, *, rubric_criteria=(), shared_prefix="") -> ArbiterDecision`:
+    - If `candidates` is empty: returns `ArbiterDecision(selected_node_id=None, accepted=False, rationale="No failing candidates.", reward_scores={})`.
+    - Prompts `Role.CRITIC` to rank partial failures, emit graded `reward_scores` in `[0.0, 1.0]`, and distill plain-English `FailureLesson` objects (normalized `hypothesis`, `error_signature`, `root_cause_lesson`, `node_ids`, `session_id`, `domain`) with `accepted=False`.
+    - If Critic JSON omits a candidate's score, defaults that candidate's score to `signal.deterministic_score` clamped to `[0.0, 1.0]`.
 
 ---
 
-### Slice 3 Contract: `smartllm/adapters/code_git.py` (`CodeGitAdapter`)
+### Slice 5a Contract (`slice-5a-telemetry`)
 
-- `domain_name == "code_git"`, `has_deterministic_tier0 == True`.
-- `snapshot_initial_state(task)`:
-  - Validates `task.repo_path` is a valid git repository (raises `ValueError` otherwise).
-  - Resolves `task.base_ref` to full 40-char commit SHA; creates detached ref `refs/smartllm/<session_key>/root` pointing to that SHA without modifying `HEAD` or working tree files.
-  - Hashes all existing files matching `task.protected_paths` globs (POSIX relative paths) using SHA256 and stores `repo_path`, `session_key`, `verify_commands`, `protected_paths`, `protected_hashes` in `StateRef.metadata`.
-- `isolate_env(state)` / `release_env(env)`:
-  - `isolate_env` creates a fresh detached git worktree under `worktree_root` (or temp dir) at `state.ref_id` and returns `EnvHandle`.
-  - `release_env` removes the worktree cleanly (`git worktree remove --force`), deletes residual directory if present, and runs `git worktree prune`; safe to call repeatedly (idempotent).
-- `apply_candidate(env, output)`:
-  - Extracts patch from `output.patch_text` if non-empty, else `output.raw_text`.
-  - Supports **both** unified diffs (`--- a/...` / `+++ b/...`) AND structured file-edit blocks (`<<<FILE relative/path>>>\n<content>\n<<<END>>>`).
-  - Extracts all touched paths BEFORE mutating the worktree. Rejects any path containing `..` or absolute paths or matching any glob in `protected_paths`.
-  - On protected-path violation: leaves worktree clean, does NOT commit, returns `StateRef(ref_id=env.state_ref.ref_id, domain="code_git", metadata={..., "protected_path_violation": True, "violated_paths": [...], "patch_error": ...})`.
-  - On empty or malformed/non-applying patch: restores worktree cleanly (`git reset --hard` + `git clean -fd`), does NOT commit, returns `StateRef(ref_id=env.state_ref.ref_id, domain="code_git", metadata={..., "patch_failed": True, "patch_error": ...})`.
-  - On clean apply: computes `DiffStat` (`files_changed`, `insertions`, `deletions`, `changed_paths`), stages only explicitly touched candidate paths (`git add -A -- <paths>` so test-runner caches are never staged), commits inside the detached worktree with local git author config (never modifying global git config), writes detached ref `refs/smartllm/<session_key>/<node_key>`, and returns new `StateRef` with the new commit SHA + `diff_stat` in metadata.
-- `verify_deterministic(env, state)`:
-  - If `state.metadata.get("protected_path_violation")`: returns `GroundingSignal(passed_all=False, stage_reached=VerificationStage.PATCH_FAILED, deterministic_score=0.0, protected_path_violation=True, error_signature=..., error_excerpt=...)` immediately without running commands.
-  - If `state.metadata.get("patch_failed")`: returns `GroundingSignal(passed_all=False, stage_reached=VerificationStage.PATCH_FAILED, deterministic_score=0.0, error_signature=..., error_excerpt=...)` immediately.
-  - Before running any command, recomputes SHA256 hashes of all `protected_paths` files inside `env.workdir` (ignoring `.git`, `__pycache__`, and `.pytest_cache` directories) and compares against `protected_hashes` (also rejecting any newly added or deleted files matching `protected_paths`): on mismatch, returns `protected_path_violation=True` immediately without running commands.
-  - Executes each command in `verify_commands` inside `env.workdir` (with `PYTHONDONTWRITEBYTECODE=1`) and `command_timeout_seconds` timeout. On timeout, MUST terminate subprocesses with bounded fallback timeouts so Windows sandboxes never hang: call `proc.kill()`, run any optional `taskkill /F /T /PID <pid>` with `timeout=2.0` (suppressing errors/timeouts), drain `proc.communicate(timeout=2.0)` with fallback pipe close (`proc.stdout.close()` / `proc.stderr.close()`), and return `timed_out=True` promptly.
-  - Classifies `stage_reached`, `passed_checks`, `total_checks`, `deterministic_score` in `[0.0, 1.0]`:
-    - Timeout → `timed_out=True`, `passed_all=False`, `stage_reached=VerificationStage.TESTS_FAILED`, `deterministic_score=0.0`.
-    - `SyntaxError` / `IndentationError` → `SYNTAX_FAILED` (`0.1`).
-    - Collection `ImportError` / `ModuleNotFoundError` / build failure → `BUILD_FAILED` (`0.2`).
-    - `mypy` / `pyright` typecheck failure → `TYPECHECK_FAILED` (`0.35`).
-    - Pytest summary parsed (`N passed`, `M failed`, `E error`): all commands exit 0 → `TESTS_PASSED`, `passed_all=True`, `deterministic_score=1.0`; partial pass (`passed > 0`, `total > 0`) → `TESTS_FAILED`, `deterministic_score = round(0.4 + 0.55 * (passed / total), 4)`; 0 passed → `TESTS_FAILED`, `deterministic_score = 0.4`.
-  - Computes stable 16-char hex SHA256 `error_signature` normalizing away temp workdir paths and memory addresses.
-- `run_probe(env, state, probe)`:
-  - Creates a **separate** isolated worktree from `state.ref_id` via `isolate_env(state)` and ALWAYS calls `release_env(probe_env)` in `try/finally`.
-  - Writes `probe.payload` to `.smartllm_probe_<safe_id>.py` inside `probe_env.workdir`, executes `probe.command` (default: `f"{sys.executable} -m pytest -q .smartllm_probe_{safe_id}.py"`) with `probe.timeout_seconds`, and returns `ProbeResult` without modifying `env.workdir` or `state.ref_id`.
-- `render_for_critic(parent, child, signal)`:
-  - Returns bounded string containing `git diff --stat`, truncated unified diff between `parent.ref_id` and `child.ref_id`, and graded `GroundingSignal` summary.
+#### `smartllm/interface/telemetry.py`
+- `build_telemetry_snapshot(session, nodes, lessons=(), *, budget=None, breaker=None, recent_score_delta=0.0, max_lessons=3) -> TelemetrySnapshot`:
+  - Counts `explored_nodes = len(nodes)`, `pruned_nodes`, `dead_end_nodes`, `verified_nodes`.
+  - Finds best node by `grounding.rank_key()` (excluding `protected_path_violation=True`) and extracts `best_node_id`, `best_stage`, `best_tier0_score`, `best_passed_checks`, `best_total_checks`.
+  - Formats top `max_lessons` lessons ordered by descending `occurrence_count` as plain-English bullets `"[x{occurrence_count}] {root_cause_lesson}"`.
+  - Sets `stagnation_warning`:
+    - When `session.status == SessionStatus.PAUSED_STAGNATION` or `(breaker and breaker.tripped)`: explicit paused warning + populates `pause_options` with the 3 required actions: `("(a) Stop and return best candidate", "(b) Add budget and widen search", "(c) Escalate to escalate_model")`.
+    - When `breaker` has `stagnant_iterations > 0` and not tripped: `"Stagnation {stagnant_iterations}/{window_k} — {remaining} more non-improving iteration(s) triggers circuit-breaker pause."`.
+- `render_telemetry(snapshot: TelemetrySnapshot) -> str`:
+  - Concise multi-line human-readable block showing: Session ID, Mode, Status, Iteration, Budget (`$spent / $max`, tokens + thought tokens, active time / max minutes), Tree counts (explored/pruned/dead-end/verified), Best Tier 0 node/stage/score + recent delta, Top Lessons, and Warning/Pause Options when present.
+
+---
+
+### Slice 5 Contract (`slice-5-orchestrator-cli-eval`)
+
+#### `smartllm/core/orchestrator.py`
+- `RubricRequiredError(ValueError)`
+- `Orchestrator`:
+  - `async def run(self, task: TaskSpec) -> RunResult`:
+    1. **Upfront Rubric Gate**: if `not self._adapter.has_deterministic_tier0` and `not task.rubric_criteria`: raise `RubricRequiredError(...)` immediately before creating a session or calling any model.
+    2. Creates a persistent session via `store.create_session(task, caps, mode=config.session.mode, rubric_criteria=task.rubric_criteria)`.
+    3. Snapshots initial state via `adapter.snapshot_initial_state(task_with_session_id)` and persists root `SearchNode` via `store.add_node(...)`.
+    4. Runs Planner triage (`Role.PLANNER`) to classify `DifficultyTier` (`easy` / `medium` / `hard`, defaulting to `MEDIUM` on parse fallback) and determine initial branch width.
+    5. Runs the anytime loop (`_execute_loop`):
+       - Before each iteration:
+         - Check `await store.is_pause_requested(session_id)`: if True, update status to `SessionStatus.PAUSED_USER`, emit `session.paused_user`, return `RunResult(solved=False, stop_reason="paused_user", ...)`.
+         - Check `budget.snapshot().exhausted`: if True, update status to `SessionStatus.PAUSED_BUDGET`, emit `session.paused_budget`, return `RunResult(solved=False, stop_reason=snap.stop_reason, ...)`.
+       - Select via `selector.select(...)` (`GEN` vs `CONT`).
+       - Assemble context: load active `hints = await store.list_hints(session_id)`, compute `shared_prefix = build_stable_prompt_prefix(task, hints)`, query top-`k` `FailureLessonMatch` from `failure_ledger` using `embeddings.embed(...)`.
+       - Expand:
+         - If `GEN`: call `router.build_gen_requests(...)` + `await router.fan_out(requests)` (or if `escalate=True`, invoke `Role.ESCALATION_WORKER` with `allow_escalation=True`).
+         - If `CONT`: invoke `Role.EXPANDER` (or `Role.ESCALATION_WORKER` if `escalate=True`) with parent's `distilled_summary` and `GroundingSignal` error excerpt.
+       - For each candidate response:
+         - Isolate env (`await adapter.isolate_env(parent_node.state_ref)`), apply candidate (`apply_candidate`), verify deterministically (`verify_deterministic`), render diff (`render_for_critic`), and ALWAYS `await adapter.release_env(env)` in `try/finally`.
+       - Partition with `Tier0Ranker.partition_passing(...)`:
+         - If clean Tier 0 passers exist: set `oracle_solved = True`. If `len(passing) >= 2`, call `probe_verifier.gather_evidence(...)`. Call `arbiter.audit_passing_candidates(...)`. If `decision.accepted` and `decision.selected_node_id`: commit atomic `StepCheckpoint` marking winner `NodeStatus.VERIFIED`, update session status to `SessionStatus.SOLVED`, emit `session.solved`, return `RunResult(solved=True, oracle_solved=True, stop_reason="solved", ...)`.
+       - Otherwise (no accepted winner):
+         - Select `Tier0Ranker.top_k_for_critic(failing)`, call `arbiter.score_partial_failures(...)`, embed extracted `FailureLesson`s via `embeddings.embed(..., EmbeddingTask.DOCUMENT)`, update `ABMCTSSelector.backpropagate_path(...)`, prune any stagnated subtrees via `store.prune_subtree(...)`, commit atomic `StepCheckpoint`, record iteration & active compute time on `BudgetController`.
+         - Observe `StagnationCircuitBreaker.observe(IterationSignal(...))`: if `state.tripped`: update session status to `SessionStatus.PAUSED_STAGNATION`, emit `session.paused_stagnation` with 3 explicit options, return `RunResult(solved=False, stop_reason="paused_stagnation", ...)`.
+  - `async def resume(self, session_id, *, add_usd=0.0, add_minutes=0.0, add_tokens=0, add_iterations=0, widen=False, escalate=False) -> RunResult`:
+    - Loads existing session via `store.get_session(session_id)` (raises `SessionNotFoundError` if missing).
+    - Calls `store.extend_session_budget(...)` (clearing `pause_requested=False`), updates status back to `SessionStatus.RUNNING`, restores `BudgetController` from persisted `spent_*` totals and `nodes`/`posteriors` from `store.list_session_nodes(session_id)`, and continues `_execute_loop` (forcing an initial `GEN` step if `widen=True`, and enabling `Role.ESCALATION_WORKER` with `allow_escalation=True` if `escalate=True`).
+
+#### `smartllm/interface/cli.py`
+- Implements `build_parser()`, `run_cli_async(argv=None, *, store_factory=None, orchestrator_factory=None) -> int`, and `main(argv=None) -> int`:
+  - `init-db`: calls `store.init_schema(embedding_dim=...)`.
+  - `start`: loads config (`--config` or `--preset`), applies `--max-budget` / `--max-minutes`, builds `TaskSpec`, runs `Orchestrator.run(task)`, prints telemetry (or JSON with `--json`), returns `0` on success.
+  - `status <session_id>`: loads session, nodes, recent events/lessons, renders `render_telemetry(...)` (or JSON with `--json`). Returns `1` if session not found.
+  - `pause <session_id>`: calls `store.set_pause_requested(session_id, True)`.
+  - `prune <session_id> <node_id>`: calls `store.prune_subtree(node_id)` and prints pruned count.
+  - `hint <session_id> <guidance>`: calls `store.add_hint(session_id, guidance, node_id=...)`.
+  - `resume <session_id>`: calls `Orchestrator.resume(session_id, add_usd=..., add_minutes=..., add_tokens=..., add_iterations=..., widen=..., escalate=...)` and prints telemetry (or JSON with `--json`).
+
+#### `smartllm/eval/harness.py`
+- `BenchmarkHarness.evaluate_suite(tasks, baseline, *, mode=None) -> BenchmarkSummary`:
+  - Supports all 5 `BaselineKind`s (`SINGLE_WORKER`, `SINGLE_CRITIC`, `BEST_OF_N_WORKER`, `SEQUENTIAL_CRITIC`, `SMARTLLM_HYBRID`).
+  - Uses injected `task_runner` if supplied (for fast deterministic harness tests) or configures and runs `Orchestrator` with baseline-appropriate caps/widths for each task under the requested `EconomicMode` (`METERED_API` dollar-matched vs `OVERNIGHT_LOCAL` wall-clock-matched).
+  - Returns `BenchmarkSummary` with `oracle_pass_at_tree`, `selected_pass_at_1`, `mean_total_tokens`, `mean_thought_tokens`, `mean_usd`, `mean_active_compute_seconds`, `circuit_breaker_trips`, and `results`.
 
 ---
 
@@ -205,48 +163,44 @@ Shared test fakes committed in baseline: `tests/fakes.py` (`MockModelClient`, `M
 
 | Condition | Expected Error / Return | Recovery / Side Effects |
 | :--- | :--- | :--- |
-| `init_schema` with conflicting `embedding_dim` | `SchemaDimensionMismatchError` | No schema modification |
-| Missing `session_id` on status/pause/extend/checkpoint | `SessionNotFoundError` | Transaction rolled back |
-| Missing `node_id` on prune/posterior/checkpoint | `NodeNotFoundError` | Transaction rolled back |
-| Failure inside `checkpoint_step` | Propagates exception | Full Postgres rollback, zero partial state |
-| Negative budget/time extension | `ValueError` | Caps unchanged |
-| Escalation without `allow_escalation=True` or USD headroom | `EscalationBlockedError` | No provider call made |
-| Provider HTTP 429 | `RateLimitError` retried up to `max_retries` | Backoff via `sleep_fn`; re-raised after cap |
-| Candidate touches `protected_paths` | `protected_path_violation=True` | Worktree clean, no commit, Tier 0 skipped |
-| Broken/unapplicable diff | `patch_failed=True` → `PATCH_FAILED` | Worktree reset clean, no commit |
-| Tier 0 or probe timeout | `timed_out=True` | Subprocess killed, worktree intact/cleaned |
+| Open-ended domain (`has_deterministic_tier0=False`) without `rubric_criteria` | `RubricRequiredError` | Zero model calls, zero sessions created |
+| `resume()` on nonexistent `session_id` | `SessionNotFoundError` | No state mutated |
+| `pause_requested=True` detected before iteration | Returns `RunResult(solved=False, stop_reason="paused_user")` | Session status set to `PAUSED_USER` |
+| Budget cap exhausted | Returns `RunResult(solved=False, stop_reason=<cap_reason>)` | Session status set to `PAUSED_BUDGET` |
+| `StagnationCircuitBreaker` trips | Returns `RunResult(solved=False, stop_reason="paused_stagnation")` | Session status set to `PAUSED_STAGNATION`, event includes 3 choices |
+| Malformed JSON from `ProbeVerifier` or `GenRMArbiter` | Graceful deterministic fallback | Never crashes orchestrator loop |
+| `backpropagate_path` with `NaN`/`inf` reward | `ValueError` | Posteriors unchanged |
+| `cli status`/`pause`/`prune`/`hint` with missing UUID | Non-zero exit code (`1` or `2`) + clear stderr message | No unhandled traceback |
 
 ---
 
 ## 4. Edge Cases & Boundary Conditions
 
-- Idempotent `init_schema()` invoked twice with identical `embedding_dim` succeeds; conflicting `embedding_dim` raises `SchemaDimensionMismatchError`.
-- `checkpoint_step` failure mid-transaction leaves `sessions.spent_tokens`, `cost_ledger`, `search_nodes`, `node_posteriors`, `failure_lessons`, and `session_events` completely unchanged.
-- `update_gen_posterior` and `update_cont_posterior` clamp rewards outside `[0, 1]` and never mutate each other's columns.
-- `prune_subtree` handles multi-level trees (root → child → grandchild → great-grandchild) without affecting sibling subtrees.
-- `BudgetController` in `OVERNIGHT_LOCAL` mode with `max_usd_budget == 0.0` does NOT falsely trip `usd_budget_exhausted` at `$0.00` spend.
-- `StagnationCircuitBreaker` does NOT reset stagnation when a lower stage (`syntax_failed` / `patch_failed`) introduces a novel `error_signature` after the session has already reached `tests_failed`.
-- `EffortRouter` in `OVERNIGHT_LOCAL` caps concurrency to `<= 2` even if `concurrency.max_concurrency` is configured higher.
-- `CodeGitAdapter` leaves zero leftover worktrees (`git worktree list` shows only host repo) and zero dirty files (`git status --porcelain` empty) after clean apply, patch failure, protected violation, timeout, or `run_probe`.
-- On Windows, subprocess timeout teardown MUST never hang waiting on `taskkill` or inherited stdout/stderr pipes: always bound `taskkill` and post-kill `communicate()` with short timeouts (<= 2s), fall back to `proc.kill()` + closing pipes, and return `timed_out=True` promptly.
+- `ABMCTSSelector.backpropagate_path` with `TreeAction.GEN` updates `GEN` on `path[-1]` and `CONT` on `path[:-1]`; with `TreeAction.CONT` updates `CONT` on all nodes in `path`.
+- `ProbeVerifier.gather_evidence` ALWAYS calls `adapter.release_env` even if `adapter.run_probe` raises an exception.
+- `GenRMArbiter.audit_passing_candidates` with > `group_size` candidates runs multiple tournament rounds until 1 finalist remains, and can reject a shortcut candidate (`accepted=False`) even if Tier 0 passed (causing `oracle_solved=True` and `solved=False`!).
+- `Orchestrator` cleanly handles `pause_requested=True` between iterations and resumes seamlessly with `resume(session_id, add_usd=..., widen=True, escalate=True)` preserving prior nodes, hints, and failure lessons.
+- `render_telemetry` accurately displays `Stagnation X/K` warnings while running and all 3 explicit choices `(a)/(b)/(c)` when `PAUSED_STAGNATION`.
+- Domain isolation AST check continues to pass across ALL files in `smartllm/memory/`, `smartllm/core/`, and `smartllm/verifiers/` (zero imports of `subprocess`, `git`, `docker`, or `pytest`).
 
 ---
 
 ## 5. Post-Merge Integration Scenarios
 
-1. **End-to-End Part 1 Flow (Zero-Cost Fakes + Live Postgres + Temp Git Repo)**:
-   - Load config via `preset_config("flash_effort_split")`, create a session in `PostgresSearchStore` (`embedding_dim=16`), snapshot a temp git repo with `CodeGitAdapter`, fan out `EffortRouter.build_gen_requests` through `MockModelClient`, apply clean & failing candidate patches, verify deterministically, commit an atomic `StepCheckpoint` with `UsageRecord` + `FailureLesson` (`MockEmbeddingClient`) + `SessionEvent`, observe `BudgetController` and `StagnationCircuitBreaker`, verify `pause_requested` cross-process roundtrip, and release all worktrees cleanly.
-2. **Domain Isolation AST Check**:
-   - Statically inspect all `.py` files under `smartllm/memory/` and `smartllm/core/` to prove zero imports of `subprocess`, `git`, `docker`, or `pytest`.
-3. **Opt-In Live Smoke Test (`tests/test_live_smoke.py`)**:
-   - Gated behind `SMARTLLM_LIVE_TESTS=1` (skipped cleanly during normal `$0` pytest runs) validating real cloud/local provider token/`thought_tokens`/`cached_tokens` normalization and a real unified-diff apply + Tier 0 run on a temp git repo.
+1. **Full End-to-End Orchestrator + Pause/Resume + Steering Flow** (Zero-Cost `MockModelClient`/`MockEmbeddingClient` + Live Postgres + Temp Git Repo):
+   - Start a session on a buggy temp git repo, verify failed iteration checkpoints & failure lessons + telemetry output, trigger `pause_requested=True` (verify `PAUSED_USER`), inject a steering `hint` and `prune` a dead branch, call `resume(..., add_usd=1.0, widen=True)` with a fixing patch, verify Tier 0 pass → Tier 1 probe evidence → Tier 2 Arbiter acceptance → `SessionStatus.SOLVED` with `oracle_solved=True` & `solved=True` and 0 leftover worktrees.
+2. **Stagnation Circuit Breaker Auto-Pause & Escalation Resume**:
+   - Feed repeated non-improving candidates for `K=2` iterations, verify auto-pause (`PAUSED_STAGNATION`), verify telemetry shows all 3 choices `(a)/(b)/(c)`, then `resume(..., escalate=True)` and verify `Role.ESCALATION_WORKER` is invoked.
+3. **Upfront Rubric Gate Enforcement**:
+   - Run `Orchestrator.run` against a mock non-deterministic adapter (`has_deterministic_tier0=False`) with empty `rubric_criteria` → raises `RubricRequiredError` with 0 model calls; confirm succeeds once `rubric_criteria` are provided.
+4. **CLI Steering Commands + Dual-Regime Benchmark Harness**:
+   - Exercise `init-db`, `start`, `status`, `pause`, `prune`, `hint`, `resume` via `run_cli_async` with injected factories, and run `BenchmarkHarness.evaluate_suite` in both `METERED_API` and `OVERNIGHT_LOCAL` modes verifying `Oracle Pass@Tree` vs `Selected Pass@1` diagnostic split.
 
 ---
 
 ## 6. Acceptance Criteria
 
-- [ ] All stubbed public interfaces implemented without contract workarounds
-- [ ] All local gates (`build`, `typecheck`, `lint`, `test`) pass per slice
-- [ ] All blind `@tester` Gate 1 (Postgres + `pgvector`), Gate 2 (config/providers/router/budget), Gate 3 (`code_git` temp-repo), and post-merge integration tests pass
-- [ ] `tests/test_live_smoke.py` exists, is cleanly gated by `SMARTLLM_LIVE_TESTS=1`, and passes syntax/type/lint checks
-- [ ] Strictly read-only `@reviewer` approves all per-slice diffs and post-merge diff
+- [ ] All Part 1 tests (40 passed, 2 skipped) continue to pass without regression
+- [ ] All Part 2 blind `@tester` tests (Slice 4, Slice 5a, Slice 5, and post-merge integration) pass against live PostgreSQL 17 + `pgvector` and temp git repos
+- [ ] `compileall`, `mypy --strict`, `ruff`, and `pytest -v` all exit `0`
+- [ ] Strictly read-only `@reviewer` (`pro`) approves all per-slice diffs and post-merge diff with 0 `BLOCKING` findings

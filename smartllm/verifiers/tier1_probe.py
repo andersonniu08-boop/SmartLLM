@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from smartllm.adapters.base import DomainAdapter
 from smartllm.core.router import EffortRouter
-from smartllm.types import ProbeEvidence, ProbeInput, SearchNode
+from smartllm.types import ProbeEvidence, ProbeInput, SearchNode, UsageRecord
 
 
 class ProbeVerifier:
@@ -17,6 +17,7 @@ class ProbeVerifier:
     def __init__(self, router: EffortRouter, adapter: DomainAdapter) -> None:
         self._router = router
         self._adapter = adapter
+        self.last_usage: list[UsageRecord] = []
 
     async def synthesize_probes(
         self,
@@ -24,6 +25,7 @@ class ProbeVerifier:
         candidates: list[SearchNode],
         *,
         max_probes: int = 3,
+        shared_prefix: str = "",
     ) -> list[ProbeInput]:
         raise NotImplementedError(
             "Slice 4: prompt PROBE_SYNTHESIZER to generate distinguishing inputs."
@@ -35,6 +37,7 @@ class ProbeVerifier:
         candidates: list[SearchNode],
         *,
         max_probes: int = 3,
+        shared_prefix: str = "",
     ) -> list[ProbeEvidence]:
         raise NotImplementedError(
             "Slice 4: run probes across isolated candidate envs and collect ProbeEvidence."
