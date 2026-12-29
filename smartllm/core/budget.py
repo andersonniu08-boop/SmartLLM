@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from smartllm.memory.models import SessionCaps
@@ -40,6 +41,21 @@ class BudgetController:
         initial_active_seconds: float = 0.0,
         initial_iterations: int = 0,
     ) -> None:
+        if not math.isfinite(caps.max_usd_budget) or caps.max_usd_budget < 0.0:
+            raise ValueError(
+                f"caps.max_usd_budget must be finite and >= 0, got {caps.max_usd_budget}."
+            )
+        if not math.isfinite(caps.max_wall_clock_minutes) or caps.max_wall_clock_minutes < 0.0:
+            raise ValueError(
+                "caps.max_wall_clock_minutes must be finite and >= 0, "
+                f"got {caps.max_wall_clock_minutes}."
+            )
+        if not math.isfinite(initial_usd) or initial_usd < 0.0:
+            raise ValueError(f"initial_usd must be finite and >= 0, got {initial_usd}.")
+        if not math.isfinite(initial_active_seconds) or initial_active_seconds < 0.0:
+            raise ValueError(
+                f"initial_active_seconds must be finite and >= 0, got {initial_active_seconds}."
+            )
         self._caps = caps
         self._mode = mode
         self._total_tokens = initial_tokens
@@ -58,14 +74,16 @@ class BudgetController:
         return self._mode
 
     def record_usage(self, usage: UsageRecord) -> None:
+        if not math.isfinite(usage.usd_cost) or usage.usd_cost < 0.0:
+            raise ValueError(f"usage.usd_cost must be finite and >= 0, got {usage.usd_cost}.")
         self._total_tokens += usage.total_tokens
         self._thought_tokens += usage.thought_tokens
         self._cached_tokens += usage.cached_tokens
         self._total_usd += usage.usd_cost
 
     def add_active_compute_seconds(self, seconds: float) -> None:
-        if seconds < 0.0:
-            raise ValueError(f"seconds must be >= 0, got {seconds}.")
+        if not math.isfinite(seconds) or seconds < 0.0:
+            raise ValueError(f"seconds must be finite and >= 0, got {seconds}.")
         self._active_compute_seconds += seconds
 
     def record_iteration(self) -> None:
@@ -79,8 +97,15 @@ class BudgetController:
         add_minutes: float = 0.0,
         add_iterations: int = 0,
     ) -> None:
-        if add_usd < 0.0 or add_tokens < 0 or add_minutes < 0.0 or add_iterations < 0:
-            raise ValueError("Budget extension deltas must be non-negative.")
+        if (
+            not math.isfinite(add_usd)
+            or not math.isfinite(add_minutes)
+            or add_usd < 0.0
+            or add_tokens < 0
+            or add_minutes < 0.0
+            or add_iterations < 0
+        ):
+            raise ValueError("Budget extension deltas must be finite and non-negative.")
         self._caps = SessionCaps(
             max_usd_budget=self._caps.max_usd_budget + add_usd,
             max_total_tokens=self._caps.max_total_tokens + add_tokens,
@@ -90,6 +115,10 @@ class BudgetController:
         )
 
     def has_escalation_headroom(self, min_usd_headroom: float = 0.05) -> bool:
+        if not math.isfinite(min_usd_headroom) or min_usd_headroom < 0.0:
+            raise ValueError(
+                f"min_usd_headroom must be finite and >= 0, got {min_usd_headroom}."
+            )
         snap = self.snapshot()
         if snap.exhausted:
             return False

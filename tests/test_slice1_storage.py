@@ -753,3 +753,183 @@ async def test_failure_ledger_upsert_dedup_and_cosine_isolation(
     top1 = await store.query_similar(s1.session_id, "code_git", vec_lock, top_k=1)
     assert len(top1) == 1
     assert top1[0].lesson.error_signature == "sig_deadlock"
+
+
+async def test_register_vector_leaves_connection_idle_and_commits_writes(
+    store: PostgresSearchStore,
+) -> None:
+    """F1 regression: register_vector_async must not leave non-autocommit conn INTRANS."""
+    store._registered_conns.clear()
+    async with store._connection() as conn:
+        assert conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+
+    # Force re-registration right before a transactional write and confirm it commits.
+    store._registered_conns.clear()
+    created = await store.create_session(_make_task("task-f1-commit"), SessionCaps())
+    fetched = await store.get_session(created.session_id)
+    assert fetched is not None
+    assert fetched.session_id == created.session_id
+    assert fetched.task_spec.task_id == "task-f1-commit"
+
+
+async def test_append_event_distinguishes_missing_node_vs_missing_session(
+    store: PostgresSearchStore,
+) -> None:
+    """F2 regression: missing event.node_id raises NodeNotFoundError, not SessionNotFoundError."""
+    s1 = await store.create_session(_make_task("task-f2-s1"), SessionCaps())
+    s2 = await store.create_session(_make_task("task-f2-s2"), SessionCaps())
+    n2 = await store.add_node(
+        SearchNode(session_id=s2.session_id, state_ref=StateRef(ref_id="sha-n2", domain="code_git"))
+    )
+
+    # Valid session + nonexistent node_id -> NodeNotFoundError.
+    with pytest.raises(NodeNotFoundError):
+        await store.append_event(
+            SessionEvent(session_id=s1.session_id, node_id=uuid4(), event_type="missing_node")
+        )
+
+    # Valid session + node_id belonging to another session -> NodeNotFoundError.
+    with pytest.raises(NodeNotFoundError):
+        await store.append_event(
+            SessionEvent(session_id=s1.session_id, node_id=n2.node_id, event_type="cross_session")
+        )
+
+    # Nonexistent session + node_id=None -> SessionNotFoundError.
+    with pytest.raises(SessionNotFoundError):
+        await store.append_event(
+            SessionEvent(session_id=uuid4(), node_id=None, event_type="missing_session")
+        )
+
+    # Nonexistent session + nonexistent node_id -> SessionNotFoundError.
+    with pytest.raises(SessionNotFoundError):
+        await store.append_event(
+            SessionEvent(session_id=uuid4(), node_id=uuid4(), event_type="missing_both")
+        )
+
+
+async def test_cross_session_isolation_in_add_node_add_hint_and_checkpoint_step(
+    store: PostgresSearchStore,
+) -> None:
+    """F3 regression: cross-session node/lesson/event references must be rejected."""
+    s1 = await store.create_session(_make_task("task-f3-s1"), SessionCaps())
+    s2 = await store.create_session(_make_task("task-f3-s2"), SessionCaps())
+    n1 = await store.add_node(
+        SearchNode(session_id=s1.session_id, state_ref=StateRef(ref_id="sha-s1", domain="code_git"))
+    )
+    n2 = await store.add_node(
+        SearchNode(session_id=s2.session_id, state_ref=StateRef(ref_id="sha-s2", domain="code_git"))
+    )
+
+    # 1. add_node with parent_id from another session -> NodeNotFoundError.
+    with pytest.raises(NodeNotFoundError):
+        await store.add_node(
+            SearchNode(
+                session_id=s1.session_id,
+                parent_id=n2.node_id,
+                depth=1,
+                state_ref=StateRef(ref_id="sha-cross-parent", domain="code_git"),
+            )
+        )
+
+    # 2. add_hint with node_id from another session -> NodeNotFoundError.
+    with pytest.raises(NodeNotFoundError):
+        await store.add_hint(s1.session_id, "cross-session hint", node_id=n2.node_id)
+
+    # 3. checkpoint_step with node.parent_id from another session -> NodeNotFoundError.
+    cross_parent_child = SearchNode(
+        session_id=s1.session_id,
+        parent_id=n2.node_id,
+        depth=1,
+        state_ref=StateRef(ref_id="sha-cp-cross-parent", domain="code_git"),
+    )
+    with pytest.raises(NodeNotFoundError):
+        await store.checkpoint_step(
+            StepCheckpoint(
+                session_id=s1.session_id,
+                node_id=cross_parent_child.node_id,
+                node=cross_parent_child,
+            )
+        )
+    assert await store.get_node(cross_parent_child.node_id) is None
+
+    # 4. checkpoint_step with posterior_target_node_id from another session -> NodeNotFoundError.
+    with pytest.raises(NodeNotFoundError):
+        await store.checkpoint_step(
+            StepCheckpoint(
+                session_id=s1.session_id,
+                node_id=n1.node_id,
+                posterior_action="gen",
+                posterior_target_node_id=n2.node_id,
+                posterior_reward=1.0,
+                increment_iteration=True,
+            )
+        )
+    n2_post = await store.get_posterior(n2.node_id)
+    assert n2_post.gen_pulls == 0
+    assert n2_post.cont_pulls == 0
+
+    # 5. checkpoint_step with failure_lesson belonging to another session -> ValueError.
+    cross_lesson = FailureLesson(
+        session_id=s2.session_id,
+        domain="code_git",
+        hypothesis="cross",
+        error_signature="sig_cross_lesson",
+        root_cause_lesson="must not upsert into s2",
+        embedding_model="mock",
+        embedding=deterministic_embedding("cross lesson", dim=TEST_DIM),
+    )
+    with pytest.raises(ValueError):
+        await store.checkpoint_step(
+            StepCheckpoint(
+                session_id=s1.session_id,
+                node_id=n1.node_id,
+                failure_lessons=(cross_lesson,),
+                increment_iteration=True,
+            )
+        )
+
+    # 6. checkpoint_step with event belonging to another session -> ValueError.
+    with pytest.raises(ValueError):
+        await store.checkpoint_step(
+            StepCheckpoint(
+                session_id=s1.session_id,
+                node_id=n1.node_id,
+                events=(SessionEvent(session_id=s2.session_id, event_type="cross_event"),),
+                increment_iteration=True,
+            )
+        )
+    assert await store.list_events(s2.session_id) == []
+
+    # 7. checkpoint_step with event.node_id from another session -> NodeNotFoundError.
+    with pytest.raises(NodeNotFoundError):
+        await store.checkpoint_step(
+            StepCheckpoint(
+                session_id=s1.session_id,
+                node_id=n1.node_id,
+                events=(
+                    SessionEvent(
+                        session_id=s1.session_id,
+                        node_id=n2.node_id,
+                        event_type="cross_event_node",
+                    ),
+                ),
+                increment_iteration=True,
+            )
+        )
+    assert await store.list_events(s1.session_id) == []
+
+    # 8. checkpoint_step with best_node_id from another session -> NodeNotFoundError.
+    with pytest.raises(NodeNotFoundError):
+        await store.checkpoint_step(
+            StepCheckpoint(
+                session_id=s1.session_id,
+                node_id=n1.node_id,
+                best_node_id=n2.node_id,
+            )
+        )
+
+    # Confirm s1 was never mutated by any of the rolled-back checkpoints.
+    s1_after = await store.get_session(s1.session_id)
+    assert s1_after is not None
+    assert s1_after.iterations_completed == 0
+    assert s1_after.best_node_id is None

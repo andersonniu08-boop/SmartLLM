@@ -65,11 +65,10 @@ def _sanitize_ref_component(raw: str, fallback: str = "item") -> str:
 
 
 def _normalize_rel_path(path: str) -> str:
-    """Normalize a relative path to POSIX form without leading './' or '/'."""
+    """Normalize a relative path to POSIX form, collapsing '.' and empty segments."""
     norm = path.replace("\\", "/")
-    while norm.startswith("./"):
-        norm = norm[2:]
-    return norm.lstrip("/")
+    parts = [seg for seg in norm.split("/") if seg not in ("", ".")]
+    return "/".join(parts)
 
 
 def _match_glob_parts(
@@ -77,8 +76,12 @@ def _match_glob_parts(
     pat_parts: list[str],
     pi: int,
     qi: int,
+    *,
+    case_insensitive: bool | None = None,
 ) -> bool:
     """Recursive segment-level glob matcher supporting '**' across directories."""
+    if case_insensitive is None:
+        case_insensitive = sys.platform == "win32"
     if qi == len(pat_parts):
         return pi == len(path_parts)
     seg = pat_parts[qi]
@@ -86,17 +89,28 @@ def _match_glob_parts(
         # Trailing '**' after a prefix like 'tests/**' requires at least one inner segment.
         min_advance = 1 if (qi == len(pat_parts) - 1 and qi > 0) else 0
         for skip in range(min_advance, len(path_parts) - pi + 1):
-            if _match_glob_parts(path_parts, pat_parts, pi + skip, qi + 1):
+            if _match_glob_parts(
+                path_parts, pat_parts, pi + skip, qi + 1, case_insensitive=case_insensitive
+            ):
                 return True
         return False
     if pi >= len(path_parts):
         return False
-    if fnmatch.fnmatchcase(path_parts[pi], seg):
-        return _match_glob_parts(path_parts, pat_parts, pi + 1, qi + 1)
+    candidate = path_parts[pi].casefold() if case_insensitive else path_parts[pi]
+    pattern_seg = seg.casefold() if case_insensitive else seg
+    if fnmatch.fnmatchcase(candidate, pattern_seg):
+        return _match_glob_parts(
+            path_parts, pat_parts, pi + 1, qi + 1, case_insensitive=case_insensitive
+        )
     return False
 
 
-def _matches_any_glob(rel_path: str, patterns: tuple[str, ...] | list[str]) -> bool:
+def _matches_any_glob(
+    rel_path: str,
+    patterns: tuple[str, ...] | list[str],
+    *,
+    case_insensitive: bool | None = None,
+) -> bool:
     """Return True if a POSIX relative path matches any configured glob pattern."""
     norm_path = _normalize_rel_path(rel_path)
     if not norm_path:
@@ -104,15 +118,15 @@ def _matches_any_glob(rel_path: str, patterns: tuple[str, ...] | list[str]) -> b
     path_parts = [p for p in norm_path.split("/") if p]
     for pattern in patterns:
         norm_pat = pattern.replace("\\", "/").strip()
-        while norm_pat.startswith("./"):
-            norm_pat = norm_pat[2:]
-        norm_pat = norm_pat.lstrip("/")
         if not norm_pat:
             continue
-        if norm_pat.endswith("/"):
-            norm_pat = f"{norm_pat}**"
-        pat_parts = [p for p in norm_pat.split("/") if p]
-        if _match_glob_parts(path_parts, pat_parts, 0, 0):
+        trailing_slash = norm_pat.endswith("/")
+        pat_parts = [p for p in norm_pat.split("/") if p not in ("", ".")]
+        if trailing_slash:
+            pat_parts.append("**")
+        if not pat_parts:
+            continue
+        if _match_glob_parts(path_parts, pat_parts, 0, 0, case_insensitive=case_insensitive):
             return True
     return False
 
@@ -151,14 +165,43 @@ def _run_git_sync(
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def _get_win_kernel32() -> Any:
+    """Return a kernel32 WinDLL with explicit 64-bit-safe Job Object signatures."""
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
 def _create_win_job_for_process(proc: subprocess.Popen[str]) -> int | None:
     """Attach a Windows Job Object with KILL_ON_JOB_CLOSE to kill full process trees."""
     if sys.platform != "win32":
         return None
+    job: int | None = None
+    kernel32: Any = None
     try:
         from ctypes import wintypes
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32 = _get_win_kernel32()
 
         class _BasicLimitInfo(ctypes.Structure):
             _fields_ = [
@@ -193,18 +236,26 @@ def _create_win_job_for_process(proc: subprocess.Popen[str]) -> int | None:
                 ("PeakJobMemoryUsed", ctypes.c_size_t),
             ]
 
-        job = int(kernel32.CreateJobObjectW(None, None))
-        if not job:
+        raw_job = kernel32.CreateJobObjectW(None, None)
+        if not raw_job:
             return None
+        job = int(raw_job)
         info = _ExtendedLimitInfo()
         info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        if not kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            kernel32.CloseHandle(job)
+            return None
         proc_handle = getattr(proc, "_handle", None)
         if proc_handle is not None and kernel32.AssignProcessToJobObject(job, int(proc_handle)):
             return job
         kernel32.CloseHandle(job)
         return None
     except Exception:
+        if job is not None and kernel32 is not None:
+            with contextlib.suppress(Exception):
+                kernel32.CloseHandle(job)
         return None
 
 
@@ -212,7 +263,7 @@ def _terminate_win_job(job: int | None) -> None:
     if job is None or sys.platform != "win32":
         return
     with contextlib.suppress(Exception):
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32 = _get_win_kernel32()
         kernel32.TerminateJobObject(job, 1)
 
 
@@ -220,7 +271,7 @@ def _close_win_job(job: int | None) -> None:
     if job is None or sys.platform != "win32":
         return
     with contextlib.suppress(Exception):
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32 = _get_win_kernel32()
         kernel32.CloseHandle(job)
 
 
@@ -276,10 +327,18 @@ def _run_shell_sync(
             try:
                 stdout, stderr = proc.communicate(timeout=2.0)
             except (subprocess.TimeoutExpired, OSError, ValueError):
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        with contextlib.suppress(Exception):
+                            pipe.close()
                 with contextlib.suppress(Exception):
                     proc.wait(timeout=1.0)
             return -1, stdout or "", stderr or "", True
     finally:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(Exception):
+                    pipe.close()
         _close_win_job(win_job)
 
 
@@ -411,6 +470,8 @@ def _validate_candidate_paths(
         parts = posix.split("/")
         if not posix or any(part in ("..", "") for part in parts):
             return f"Invalid or traversing path is not allowed in candidate patch: {p}", [], []
+        if any(part.lower() == ".git" for part in parts):
+            return f"Modifying .git paths is not allowed in candidate patch: {p}", [], []
         normalized.append(posix)
         if _matches_any_glob(posix, protected_paths):
             violated.append(posix)

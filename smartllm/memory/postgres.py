@@ -374,6 +374,9 @@ class PostgresSearchStore:
         except psycopg.ProgrammingError:
             # Extension may not exist yet before init_schema() creates it.
             pass
+        finally:
+            if not conn.autocommit:
+                await conn.rollback()
 
     async def open(self) -> None:
         """Open the async connection pool and register pgvector codecs."""
@@ -419,8 +422,12 @@ class PostgresSearchStore:
         assert self._pool is not None
         async with self._pool.connection() as conn:
             if register_vector and conn not in self._registered_conns:
-                await register_vector_async(conn)
-                self._registered_conns.add(conn)
+                try:
+                    await register_vector_async(conn)
+                    self._registered_conns.add(conn)
+                finally:
+                    if not conn.autocommit:
+                        await conn.rollback()
             yield conn
 
     def _validate_embedding(self, embedding: Sequence[float]) -> Vector:
@@ -737,8 +744,8 @@ class PostgresSearchStore:
                     raise SessionNotFoundError(str(node.session_id))
                 if node.parent_id is not None:
                     await cur.execute(
-                        "SELECT 1 FROM search_nodes WHERE node_id = %s",
-                        (node.parent_id,),
+                        "SELECT 1 FROM search_nodes WHERE node_id = %s AND session_id = %s",
+                        (node.parent_id, node.session_id),
                     )
                     if await cur.fetchone() is None:
                         raise NodeNotFoundError(str(node.parent_id))
@@ -839,10 +846,20 @@ class PostgresSearchStore:
         node_id: UUID,
         action: Literal["gen", "cont"],
         reward: float,
+        *,
+        session_id: UUID | None = None,
     ) -> NodePosterior:
         clamped = min(max(float(reward), 0.0), 1.0)
         alpha_delta = clamped
         beta_delta = 1.0 - clamped
+        session_clause = (
+            " AND EXISTS ("
+            "SELECT 1 FROM search_nodes sn "
+            "WHERE sn.node_id = node_posteriors.node_id AND sn.session_id = %s"
+            ")"
+            if session_id is not None
+            else ""
+        )
         if action == "gen":
             sql = f"""
                 UPDATE node_posteriors
@@ -851,7 +868,7 @@ class PostgresSearchStore:
                     gen_beta = gen_beta + %s,
                     gen_pulls = gen_pulls + 1,
                     updated_at = NOW()
-                WHERE node_id = %s
+                WHERE node_id = %s{session_clause}
                 RETURNING {_POSTERIOR_COLUMNS}
             """
         elif action == "cont":
@@ -862,14 +879,19 @@ class PostgresSearchStore:
                     cont_beta = cont_beta + %s,
                     cont_pulls = cont_pulls + 1,
                     updated_at = NOW()
-                WHERE node_id = %s
+                WHERE node_id = %s{session_clause}
                 RETURNING {_POSTERIOR_COLUMNS}
             """
         else:
             raise ValueError(f"Unsupported posterior action: {action!r}")
 
+        params: tuple[Any, ...] = (
+            (alpha_delta, beta_delta, node_id, session_id)
+            if session_id is not None
+            else (alpha_delta, beta_delta, node_id)
+        )
         async with conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(sql, (alpha_delta, beta_delta, node_id))
+            await cur.execute(sql, params)
             row = await cur.fetchone()
             if row is None:
                 raise NodeNotFoundError(str(node_id))
@@ -1047,6 +1069,14 @@ class PostgresSearchStore:
             if checkpoint.node is not None:
                 if checkpoint.node.session_id != checkpoint.session_id:
                     raise ValueError("checkpoint.node.session_id must match checkpoint.session_id.")
+                if checkpoint.node.parent_id is not None:
+                    async with conn.cursor(row_factory=dict_row) as cur:
+                        await cur.execute(
+                            "SELECT 1 FROM search_nodes WHERE node_id = %s AND session_id = %s",
+                            (checkpoint.node.parent_id, checkpoint.session_id),
+                        )
+                        if await cur.fetchone() is None:
+                            raise NodeNotFoundError(str(checkpoint.node.parent_id))
                 await self._insert_node_on_conn(conn, checkpoint.node, on_conflict_ignore=True)
 
             node_tokens_delta = sum(
@@ -1089,6 +1119,15 @@ class PostgresSearchStore:
                 if await cur.fetchone() is None:
                     raise NodeNotFoundError(str(checkpoint.node_id))
 
+            if checkpoint.posterior_target_node_id is not None:
+                async with conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        "SELECT 1 FROM search_nodes WHERE node_id = %s AND session_id = %s",
+                        (checkpoint.posterior_target_node_id, checkpoint.session_id),
+                    )
+                    if await cur.fetchone() is None:
+                        raise NodeNotFoundError(str(checkpoint.posterior_target_node_id))
+
             if checkpoint.posterior_action is not None and checkpoint.posterior_reward is not None:
                 target_node_id = checkpoint.posterior_target_node_id or checkpoint.node_id
                 await self._update_posterior_on_conn(
@@ -1096,16 +1135,50 @@ class PostgresSearchStore:
                     target_node_id,
                     checkpoint.posterior_action,
                     checkpoint.posterior_reward,
+                    session_id=checkpoint.session_id,
                 )
 
             for usage in checkpoint.usage_records:
+                if usage.node_id is not None:
+                    async with conn.cursor(row_factory=dict_row) as cur:
+                        await cur.execute(
+                            "SELECT 1 FROM search_nodes WHERE node_id = %s AND session_id = %s",
+                            (usage.node_id, checkpoint.session_id),
+                        )
+                        if await cur.fetchone() is None:
+                            raise NodeNotFoundError(str(usage.node_id))
                 await self._insert_usage_on_conn(conn, checkpoint.session_id, usage)
 
             for lesson in checkpoint.failure_lessons:
+                if lesson.session_id != checkpoint.session_id:
+                    raise ValueError(
+                        "checkpoint failure_lesson.session_id must match checkpoint.session_id."
+                    )
                 await self._upsert_lesson_on_conn(conn, lesson)
 
             for event in checkpoint.events:
+                if event.session_id != checkpoint.session_id:
+                    raise ValueError(
+                        "checkpoint event.session_id must match checkpoint.session_id."
+                    )
+                if event.node_id is not None:
+                    async with conn.cursor(row_factory=dict_row) as cur:
+                        await cur.execute(
+                            "SELECT 1 FROM search_nodes WHERE node_id = %s AND session_id = %s",
+                            (event.node_id, checkpoint.session_id),
+                        )
+                        if await cur.fetchone() is None:
+                            raise NodeNotFoundError(str(event.node_id))
                 await self._append_event_on_conn(conn, event)
+
+            if checkpoint.best_node_id is not None:
+                async with conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        "SELECT 1 FROM search_nodes WHERE node_id = %s AND session_id = %s",
+                        (checkpoint.best_node_id, checkpoint.session_id),
+                    )
+                    if await cur.fetchone() is None:
+                        raise NodeNotFoundError(str(checkpoint.best_node_id))
 
             total_tokens_delta = sum(usage.total_tokens for usage in checkpoint.usage_records)
             thought_tokens_delta = sum(usage.thought_tokens for usage in checkpoint.usage_records)
@@ -1162,8 +1235,8 @@ class PostgresSearchStore:
                 raise SessionNotFoundError(str(session_id))
             if node_id is not None:
                 await cur.execute(
-                    "SELECT 1 FROM search_nodes WHERE node_id = %s",
-                    (node_id,),
+                    "SELECT 1 FROM search_nodes WHERE node_id = %s AND session_id = %s",
+                    (node_id, session_id),
                 )
                 if await cur.fetchone() is None:
                     raise NodeNotFoundError(str(node_id))
@@ -1293,9 +1366,28 @@ class PostgresSearchStore:
 
     async def append_event(self, event: SessionEvent) -> SessionEvent:
         async with self._connection() as conn, conn.transaction():
+            if event.node_id is not None:
+                async with conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        "SELECT 1 FROM search_nodes WHERE node_id = %s AND session_id = %s",
+                        (event.node_id, event.session_id),
+                    )
+                    if await cur.fetchone() is None:
+                        await cur.execute(
+                            "SELECT 1 FROM sessions WHERE session_id = %s",
+                            (event.session_id,),
+                        )
+                        if await cur.fetchone() is None:
+                            raise SessionNotFoundError(str(event.session_id))
+                        raise NodeNotFoundError(str(event.node_id))
             try:
                 return await self._append_event_on_conn(conn, event)
             except pg_errors.ForeignKeyViolation as exc:
+                constraint = getattr(exc.diag, "constraint_name", None)
+                if constraint == "session_events_node_id_fkey" or (
+                    constraint is not None and "node_id" in constraint
+                ):
+                    raise NodeNotFoundError(str(event.node_id)) from exc
                 raise SessionNotFoundError(str(event.session_id)) from exc
 
     async def list_events(

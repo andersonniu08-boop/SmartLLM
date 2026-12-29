@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
 
@@ -38,7 +39,7 @@ def _extract_retry_after(response: Any) -> float | None:
         value = float(raw)
     except (TypeError, ValueError):
         return None
-    return value if value >= 0.0 else None
+    return value if math.isfinite(value) and value >= 0.0 else None
 
 
 def _map_openai_error(exc: Exception) -> ProviderError:

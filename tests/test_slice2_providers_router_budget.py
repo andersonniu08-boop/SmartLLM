@@ -918,3 +918,59 @@ def test_stagnation_circuit_breaker_progress_regression_and_reset() -> None:
     )
     assert after_reset.stagnant_iterations == 1
     assert after_reset.tripped is False
+
+
+def test_extract_retry_after_rejects_non_finite_values() -> None:
+    """Slice 2 NIT guard: _extract_retry_after ignores NaN, inf, -inf, and negatives."""
+    from smartllm.providers.openai_compat import _extract_retry_after
+
+    for raw in ("inf", "-inf", "Infinity", "nan", "NaN", "-1.0", "not-a-number"):
+        resp = SimpleNamespace(headers={"Retry-After": raw})
+        assert _extract_retry_after(resp) is None
+
+    assert _extract_retry_after(SimpleNamespace(headers={"Retry-After": "0"})) == pytest.approx(0.0)
+    assert _extract_retry_after(SimpleNamespace(headers={"retry-after": "2.5"})) == pytest.approx(
+        2.5
+    )
+
+
+def test_budget_controller_rejects_non_finite_float_inputs() -> None:
+    """Slice 2 NIT guard: BudgetController rejects NaN and inf across all float entry points."""
+    non_finite = (float("nan"), float("inf"), float("-inf"))
+
+    for bad in non_finite:
+        with pytest.raises(ValueError):
+            BudgetController(SessionCaps(max_usd_budget=bad))
+        with pytest.raises(ValueError):
+            BudgetController(SessionCaps(max_wall_clock_minutes=bad))
+        with pytest.raises(ValueError):
+            BudgetController(SessionCaps(), initial_usd=bad)
+        with pytest.raises(ValueError):
+            BudgetController(SessionCaps(), initial_active_seconds=bad)
+
+    ctrl = BudgetController(SessionCaps(max_usd_budget=1.0))
+    for bad in non_finite:
+        with pytest.raises(ValueError):
+            ctrl.record_usage(
+                UsageRecord(
+                    role_slot=RoleSlot.WORKER_MODEL,
+                    role=Role.EXPANDER,
+                    provider="mock",
+                    model="mock-model",
+                    usd_cost=bad,
+                )
+            )
+        with pytest.raises(ValueError):
+            ctrl.add_active_compute_seconds(bad)
+        with pytest.raises(ValueError):
+            ctrl.extend_budget(add_usd=bad)
+        with pytest.raises(ValueError):
+            ctrl.extend_budget(add_minutes=bad)
+        with pytest.raises(ValueError):
+            ctrl.has_escalation_headroom(min_usd_headroom=bad)
+
+    # Confirm valid state was never poisoned by any rejected call.
+    snap = ctrl.snapshot()
+    assert snap.total_usd == pytest.approx(0.0)
+    assert snap.active_compute_seconds == pytest.approx(0.0)
+    assert snap.exhausted is False

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -502,3 +503,159 @@ async def test_run_probe_is_isolated_and_handles_timeout(tmp_path: Path) -> None
 
     assert _worktree_count(repo) == 1
     assert _git(repo, "status", "--porcelain") == ""
+
+
+async def test_path_normalization_case_insensitive_globs_and_git_blocking(
+    tmp_path: Path,
+) -> None:
+    """F4 regression: collapse '.', handle NTFS case-insensitivity, and block .git paths."""
+    from smartllm.adapters.code_git import (
+        _matches_any_glob,
+        _normalize_rel_path,
+        _validate_candidate_paths,
+    )
+
+    assert _normalize_rel_path("tests/./test_foo.py") == "tests/test_foo.py"
+    assert _normalize_rel_path("./tests/././sub/./test_foo.py") == "tests/sub/test_foo.py"
+    assert _normalize_rel_path("tests\\\\.\\\\test_foo.py") == "tests/test_foo.py"
+    # '..' must remain visible so _validate_candidate_paths rejects traversal.
+    assert _normalize_rel_path("tests/../app.py") == "tests/../app.py"
+
+    # Explicit case-insensitive matching (Windows NTFS) vs case-sensitive.
+    assert _matches_any_glob("TESTS/test_foo.py", ("tests/*",), case_insensitive=True) is True
+    assert (
+        _matches_any_glob("Tests/./Sub/Test_Bar.py", ("tests/**",), case_insensitive=True) is True
+    )
+    assert _matches_any_glob("TESTS/test_foo.py", ("tests/*",), case_insensitive=False) is False
+
+    # .git paths (any casing, nested or top-level) must be blocked.
+    for git_path in (".git/config", ".GIT/hooks/pre-commit", "./.git/HEAD", "sub/.git/config"):
+        invalid_reason, _, _ = _validate_candidate_paths([git_path], ("tests/*",))
+        assert invalid_reason is not None and ".git" in invalid_reason
+
+    # End-to-end apply_candidate checks on a real worktree.
+    repo = _create_sample_repo(tmp_path)
+    adapter = CodeGitAdapter(worktree_root=tmp_path / "wt")
+    state0 = await adapter.snapshot_initial_state(
+        _make_task(repo, protected_paths=("tests/*",))
+    )
+    env = await adapter.isolate_env(state0)
+    try:
+        # Internal '.' bypass attempt must be caught as protected_path_violation.
+        st_dot = await adapter.apply_candidate(
+            env,
+            ModelOutput(
+                raw_text="<<<FILE tests/./test_app.py>>>\ndef test_hack(): pass\n<<<END>>>\n"
+            ),
+        )
+        assert st_dot.metadata.get("protected_path_violation") is True
+        assert st_dot.ref_id == state0.ref_id
+
+        # .git write attempt must fail without mutating the worktree.
+        st_git = await adapter.apply_candidate(
+            env,
+            ModelOutput(raw_text="<<<FILE .git/config>>>\n[core]\n<<<END>>>\n"),
+        )
+        assert st_git.metadata.get("patch_failed") is True
+        assert st_git.ref_id == state0.ref_id
+
+        # On Windows, uppercase TESTS/test_app.py must also trigger protected_path_violation.
+        if sys.platform == "win32":
+            st_case = await adapter.apply_candidate(
+                env,
+                ModelOutput(
+                    raw_text="<<<FILE TESTS/test_app.py>>>\ndef test_hack(): pass\n<<<END>>>\n"
+                ),
+            )
+            assert st_case.metadata.get("protected_path_violation") is True
+            assert st_case.ref_id == state0.ref_id
+    finally:
+        await adapter.release_env(env)
+
+
+def test_run_shell_sync_timeout_fallback_closes_pipes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F5 regression: timeout fallback closes proc.stdout and proc.stderr before returning."""
+    import io
+
+    from smartllm.adapters import code_git
+
+    stdout_pipe = io.StringIO()
+    stderr_pipe = io.StringIO()
+
+    class _FakeProc:
+        pid = 999_999
+        returncode: int | None = None
+        stdout = stdout_pipe
+        stderr = stderr_pipe
+        _handle = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            raise subprocess.TimeoutExpired(cmd="hang", timeout=timeout or 0.1)
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            return -1
+
+    monkeypatch.setattr("smartllm.adapters.code_git.subprocess.Popen", lambda *a, **kw: _FakeProc())
+    monkeypatch.setattr(code_git, "_create_win_job_for_process", lambda proc: None)
+    monkeypatch.setattr("smartllm.adapters.code_git.subprocess.run", lambda *a, **kw: None)
+
+    rc, out, err, timed_out = code_git._run_shell_sync("hang", cwd=tmp_path, timeout=0.05)
+    assert rc == -1
+    assert timed_out is True
+    assert out == ""
+    assert err == ""
+    assert stdout_pipe.closed is True
+    assert stderr_pipe.closed is True
+
+
+def test_win_job_object_ctypes_signatures_and_exception_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F6 regression: explicit 64-bit-safe ctypes signatures and CloseHandle on exception."""
+    from smartllm.adapters import code_git
+
+    if sys.platform == "win32":
+        from ctypes import wintypes
+
+        k32 = code_git._get_win_kernel32()
+        assert k32.CreateJobObjectW.restype is wintypes.HANDLE
+        assert k32.CreateJobObjectW.argtypes == [wintypes.LPVOID, wintypes.LPCWSTR]
+        assert k32.SetInformationJobObject.restype is wintypes.BOOL
+        assert k32.AssignProcessToJobObject.restype is wintypes.BOOL
+        assert k32.AssignProcessToJobObject.argtypes == [wintypes.HANDLE, wintypes.HANDLE]
+        assert k32.TerminateJobObject.restype is wintypes.BOOL
+        assert k32.TerminateJobObject.argtypes == [wintypes.HANDLE, wintypes.UINT]
+        assert k32.CloseHandle.restype is wintypes.BOOL
+        assert k32.CloseHandle.argtypes == [wintypes.HANDLE]
+
+    closed_handles: list[int] = []
+    wide_handle = 0x1_0000_0042  # > 32-bit signed int max
+
+    class _FailingKernel32:
+        def CreateJobObjectW(self, _sec: Any, _name: Any) -> int:
+            return wide_handle
+
+        def SetInformationJobObject(self, _job: int, _cls: int, _info: Any, _sz: int) -> int:
+            raise OSError("simulated failure after CreateJobObjectW")
+
+        def AssignProcessToJobObject(self, _job: int, _proc: int) -> int:
+            return 1
+
+        def CloseHandle(self, handle: int) -> int:
+            closed_handles.append(handle)
+            return 1
+
+    monkeypatch.setattr("smartllm.adapters.code_git.sys.platform", "win32")
+    monkeypatch.setattr(code_git, "_get_win_kernel32", lambda: _FailingKernel32())
+
+    class _DummyProc:
+        _handle = 0x1_0000_0099
+
+    result = code_git._create_win_job_for_process(_DummyProc())  # type: ignore[arg-type]
+    assert result is None
+    assert closed_handles == [wide_handle]
