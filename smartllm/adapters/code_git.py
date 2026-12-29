@@ -96,7 +96,7 @@ def _match_glob_parts(
         return False
     if pi >= len(path_parts):
         return False
-    candidate = path_parts[pi].casefold() if case_insensitive else path_parts[pi]
+    candidate = path_parts[pi].rstrip(" .").casefold() if case_insensitive else path_parts[pi]
     pattern_seg = seg.casefold() if case_insensitive else seg
     if fnmatch.fnmatchcase(candidate, pattern_seg):
         return _match_glob_parts(
@@ -470,11 +470,19 @@ def _validate_candidate_paths(
         parts = posix.split("/")
         if not posix or any(part in ("..", "") for part in parts):
             return f"Invalid or traversing path is not allowed in candidate patch: {p}", [], []
-        if any(part.lower() == ".git" for part in parts):
+        if any(part.rstrip(" .").casefold() == ".git" for part in parts):
             return f"Modifying .git paths is not allowed in candidate patch: {p}", [], []
-        normalized.append(posix)
         if _matches_any_glob(posix, protected_paths):
             violated.append(posix)
+            normalized.append(posix)
+            continue
+        if sys.platform == "win32" and any(part.endswith((".", " ")) for part in parts):
+            return (
+                f"Trailing dot or space path segment is not allowed on Windows: {p}",
+                [],
+                [],
+            )
+        normalized.append(posix)
 
     return None, sorted(set(violated)), list(dict.fromkeys(normalized))
 

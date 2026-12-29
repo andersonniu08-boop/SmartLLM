@@ -928,8 +928,70 @@ async def test_cross_session_isolation_in_add_node_add_hint_and_checkpoint_step(
             )
         )
 
-    # Confirm s1 was never mutated by any of the rolled-back checkpoints.
+    # 9. checkpoint_step with checkpoint.node.node_id != checkpoint.node_id -> ValueError.
+    with pytest.raises(ValueError, match="node_id"):
+        await store.checkpoint_step(
+            StepCheckpoint(
+                session_id=s1.session_id,
+                node_id=n1.node_id,
+                node=SearchNode(
+                    node_id=n2.node_id,
+                    session_id=s1.session_id,
+                    state_ref=StateRef(ref_id="sha-mismatch", domain="code_git"),
+                ),
+            )
+        )
+
+    # 10. checkpoint_step with failure_lesson cross-session node_id -> NodeNotFoundError.
+    with pytest.raises(NodeNotFoundError):
+        await store.checkpoint_step(
+            StepCheckpoint(
+                session_id=s1.session_id,
+                node_id=n1.node_id,
+                failure_lessons=(
+                    FailureLesson(
+                        session_id=s1.session_id,
+                        domain="code_git",
+                        hypothesis="cross node_id in lesson",
+                        error_signature="sig_cross_lesson_node",
+                        root_cause_lesson="must not link another session's node",
+                        embedding_model="mock",
+                        embedding=deterministic_embedding("cross lesson node", dim=TEST_DIM),
+                        node_ids=(n2.node_id,),
+                    ),
+                ),
+            )
+        )
+
+    # 11. record_usage with cross-session or missing node_id -> NodeNotFoundError.
+    for bad_node_id in (n2.node_id, uuid4()):
+        with pytest.raises(NodeNotFoundError):
+            await store.record_usage(
+                s1.session_id,
+                UsageRecord(
+                    node_id=bad_node_id,
+                    role_slot=RoleSlot.PROBE_MODEL,
+                    role=Role.PROBE_SYNTHESIZER,
+                    provider="openai",
+                    model="gpt-5",
+                    input_tokens=10,
+                    output_tokens=5,
+                    usd_cost=0.01,
+                ),
+            )
+
+    # 12. update_session_status with cross-session or missing best_node_id -> NodeNotFoundError.
+    for bad_best_id in (n2.node_id, uuid4()):
+        with pytest.raises(NodeNotFoundError):
+            await store.update_session_status(
+                s1.session_id,
+                SessionStatus.PAUSED_USER,
+                best_node_id=bad_best_id,
+            )
+
+    # Confirm s1 was never mutated by any of the rolled-back operations.
     s1_after = await store.get_session(s1.session_id)
     assert s1_after is not None
     assert s1_after.iterations_completed == 0
     assert s1_after.best_node_id is None
+    assert s1_after.status == SessionStatus.RUNNING

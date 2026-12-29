@@ -6,7 +6,7 @@ import asyncio
 import math
 import weakref
 from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal
@@ -367,16 +367,18 @@ class PostgresSearchStore:
     def embedding_dim(self) -> int:
         return self._embedding_dim
 
-    async def _configure_connection(self, conn: AsyncConnection[Any]) -> None:
+    async def _register_vector_on_conn(self, conn: AsyncConnection[Any]) -> None:
         try:
             await register_vector_async(conn)
             self._registered_conns.add(conn)
-        except psycopg.ProgrammingError:
-            # Extension may not exist yet before init_schema() creates it.
-            pass
         finally:
-            if not conn.autocommit:
+            if not conn.autocommit and not conn.closed:
                 await conn.rollback()
+
+    async def _configure_connection(self, conn: AsyncConnection[Any]) -> None:
+        # Extension may not exist yet before init_schema() creates it.
+        with suppress(psycopg.ProgrammingError):
+            await self._register_vector_on_conn(conn)
 
     async def open(self) -> None:
         """Open the async connection pool and register pgvector codecs."""
@@ -422,12 +424,7 @@ class PostgresSearchStore:
         assert self._pool is not None
         async with self._pool.connection() as conn:
             if register_vector and conn not in self._registered_conns:
-                try:
-                    await register_vector_async(conn)
-                    self._registered_conns.add(conn)
-                finally:
-                    if not conn.autocommit:
-                        await conn.rollback()
+                await self._register_vector_on_conn(conn)
             yield conn
 
     def _validate_embedding(self, embedding: Sequence[float]) -> Vector:
@@ -485,8 +482,7 @@ class PostgresSearchStore:
                     (str(dim),),
                 )
 
-            await register_vector_async(conn)
-            self._registered_conns.add(conn)
+            await self._register_vector_on_conn(conn)
             self._embedding_dim = dim
 
     async def create_session(
@@ -566,6 +562,19 @@ class PostgresSearchStore:
             conn.transaction(),
             conn.cursor(row_factory=dict_row) as cur,
         ):
+            if best_node_id is not None:
+                await cur.execute(
+                    "SELECT 1 FROM sessions WHERE session_id = %s",
+                    (session_id,),
+                )
+                if await cur.fetchone() is None:
+                    raise SessionNotFoundError(str(session_id))
+                await cur.execute(
+                    "SELECT 1 FROM search_nodes WHERE node_id = %s AND session_id = %s",
+                    (best_node_id, session_id),
+                )
+                if await cur.fetchone() is None:
+                    raise NodeNotFoundError(str(best_node_id))
             await cur.execute(
                 f"""
                     UPDATE sessions
@@ -1006,6 +1015,19 @@ class PostgresSearchStore:
         vector = self._validate_embedding(lesson.embedding)
         unique_node_ids = list(dict.fromkeys(lesson.node_ids))
         async with conn.cursor(row_factory=dict_row) as cur:
+            if unique_node_ids:
+                await cur.execute(
+                    """
+                    SELECT node_id
+                    FROM search_nodes
+                    WHERE node_id = ANY(%s) AND session_id <> %s
+                    LIMIT 1
+                    """,
+                    (unique_node_ids, lesson.session_id),
+                )
+                foreign_row = await cur.fetchone()
+                if foreign_row is not None:
+                    raise NodeNotFoundError(str(foreign_row["node_id"]))
             await cur.execute(
                 f"""
                 INSERT INTO failure_lessons (
@@ -1069,6 +1091,8 @@ class PostgresSearchStore:
             if checkpoint.node is not None:
                 if checkpoint.node.session_id != checkpoint.session_id:
                     raise ValueError("checkpoint.node.session_id must match checkpoint.session_id.")
+                if checkpoint.node.node_id != checkpoint.node_id:
+                    raise ValueError("checkpoint.node.node_id must match checkpoint.node_id.")
                 if checkpoint.node.parent_id is not None:
                     async with conn.cursor(row_factory=dict_row) as cur:
                         await cur.execute(
@@ -1316,6 +1340,13 @@ class PostgresSearchStore:
                 )
                 if await cur.fetchone() is None:
                     raise SessionNotFoundError(str(session_id))
+                if usage.node_id is not None:
+                    await cur.execute(
+                        "SELECT 1 FROM search_nodes WHERE node_id = %s AND session_id = %s",
+                        (usage.node_id, session_id),
+                    )
+                    if await cur.fetchone() is None:
+                        raise NodeNotFoundError(str(usage.node_id))
             await self._insert_usage_on_conn(conn, session_id, usage)
 
     async def list_usage(self, session_id: UUID) -> list[UsageRecord]:

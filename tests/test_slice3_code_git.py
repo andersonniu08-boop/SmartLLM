@@ -528,10 +528,21 @@ async def test_path_normalization_case_insensitive_globs_and_git_blocking(
     )
     assert _matches_any_glob("TESTS/test_foo.py", ("tests/*",), case_insensitive=False) is False
 
-    # .git paths (any casing, nested or top-level) must be blocked.
-    for git_path in (".git/config", ".GIT/hooks/pre-commit", "./.git/HEAD", "sub/.git/config"):
+    # .git paths (any casing, trailing NTFS dots/spaces, nested or top-level) must be blocked.
+    for git_path in (
+        ".git/config",
+        ".GIT/hooks/pre-commit",
+        "./.git/HEAD",
+        "sub/.git/config",
+        ".git./config",
+        "sub/.git /hooks",
+    ):
         invalid_reason, _, _ = _validate_candidate_paths([git_path], ("tests/*",))
         assert invalid_reason is not None and ".git" in invalid_reason
+
+    # Windows NTFS trailing-dot/space aliases must still match protected_paths globs.
+    assert _matches_any_glob("tests./test_app.py", ("tests/**",), case_insensitive=True) is True
+    assert _matches_any_glob("tests/test_app.py.", ("tests/*.py",), case_insensitive=True) is True
 
     # End-to-end apply_candidate checks on a real worktree.
     repo = _create_sample_repo(tmp_path)
@@ -559,7 +570,7 @@ async def test_path_normalization_case_insensitive_globs_and_git_blocking(
         assert st_git.metadata.get("patch_failed") is True
         assert st_git.ref_id == state0.ref_id
 
-        # On Windows, uppercase TESTS/test_app.py must also trigger protected_path_violation.
+        # On Windows, uppercase and NTFS trailing-dot/space aliases must also be blocked.
         if sys.platform == "win32":
             st_case = await adapter.apply_candidate(
                 env,
@@ -569,6 +580,24 @@ async def test_path_normalization_case_insensitive_globs_and_git_blocking(
             )
             assert st_case.metadata.get("protected_path_violation") is True
             assert st_case.ref_id == state0.ref_id
+
+            st_ntfs_protected = await adapter.apply_candidate(
+                env,
+                ModelOutput(
+                    raw_text="<<<FILE tests./test_app.py>>>\ndef test_hack(): pass\n<<<END>>>\n"
+                ),
+            )
+            assert st_ntfs_protected.metadata.get("protected_path_violation") is True
+            assert st_ntfs_protected.ref_id == state0.ref_id
+
+            st_ntfs_dot = await adapter.apply_candidate(
+                env,
+                ModelOutput(
+                    raw_text="<<<FILE src/app.py.>>>\n# trailing dot\n<<<END>>>\n"
+                ),
+            )
+            assert st_ntfs_dot.metadata.get("patch_failed") is True
+            assert st_ntfs_dot.ref_id == state0.ref_id
     finally:
         await adapter.release_env(env)
 

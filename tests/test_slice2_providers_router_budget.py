@@ -974,3 +974,16 @@ def test_budget_controller_rejects_non_finite_float_inputs() -> None:
     assert snap.total_usd == pytest.approx(0.0)
     assert snap.active_compute_seconds == pytest.approx(0.0)
     assert snap.exhausted is False
+
+    # StagnationCircuitBreaker must also reject non-finite epsilon and best_score.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            StagnationCircuitBreaker(window_k=3, epsilon=bad)
+        breaker = StagnationCircuitBreaker(window_k=3)
+        with pytest.raises(ValueError):
+            breaker.observe(
+                IterationSignal(
+                    stage_reached=VerificationStage.TESTS_FAILED,
+                    best_score=bad,
+                )
+            )

@@ -198,8 +198,8 @@ class StagnationCircuitBreaker:
     def __init__(self, *, window_k: int = 3, epsilon: float = 1e-4) -> None:
         if window_k < 1:
             raise ValueError(f"window_k must be >= 1, got {window_k}.")
-        if epsilon < 0.0:
-            raise ValueError(f"epsilon must be >= 0.0, got {epsilon}.")
+        if not math.isfinite(epsilon) or epsilon < 0.0:
+            raise ValueError(f"epsilon must be finite and >= 0.0, got {epsilon}.")
         self._window_k = window_k
         self._epsilon = epsilon
         self._stagnant_iterations = 0
@@ -215,6 +215,8 @@ class StagnationCircuitBreaker:
         return self._window_k
 
     def observe(self, signal: IterationSignal) -> CircuitBreakerState:
+        if not math.isfinite(signal.best_score):
+            raise ValueError(f"signal.best_score must be finite, got {signal.best_score}.")
         prev_best_stage = self._best_stage
         at_or_above_best_stage = (
             prev_best_stage is None
