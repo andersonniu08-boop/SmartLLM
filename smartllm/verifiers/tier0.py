@@ -42,4 +42,15 @@ class Tier0Ranker:
         failing: list[tuple[SearchNode, GroundingSignal]],
     ) -> list[tuple[SearchNode, GroundingSignal]]:
         """Keep the highest-ranked candidate per distinct non-empty error_signature."""
-        raise NotImplementedError("Slice 4: deduplicate failing candidates by error_signature.")
+        ordered = sorted(failing, key=lambda item: item[1].rank_key(), reverse=True)
+        seen_signatures: set[str] = set()
+        deduped: list[tuple[SearchNode, GroundingSignal]] = []
+        for node, signal in ordered:
+            sig = signal.error_signature
+            if not sig:
+                deduped.append((node, signal))
+                continue
+            if sig not in seen_signatures:
+                seen_signatures.add(sig)
+                deduped.append((node, signal))
+        return deduped

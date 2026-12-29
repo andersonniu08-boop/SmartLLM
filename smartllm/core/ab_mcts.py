@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import random
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -61,6 +62,8 @@ class ABMCTSSelector:
         children_by_parent: dict[UUID, list[UUID]],
     ) -> SelectionDecision:
         """Traverse from root choosing between virtual GEN and active child CONT."""
+        if root_id not in nodes:
+            raise KeyError(root_id)
         current_id = root_id
         path: list[UUID] = [current_id]
 
@@ -121,4 +124,35 @@ class ABMCTSSelector:
         posteriors: dict[UUID, NodePosterior],
     ) -> list[tuple[UUID, str]]:
         """Update separated GEN/CONT posteriors along `path` and return (node_id, 'gen'|'cont')."""
-        raise NotImplementedError("Slice 4: implement separated GEN vs CONT backpropagation.")
+        if not math.isfinite(reward):
+            raise ValueError(f"reward must be finite, got {reward!r}")
+        if action not in (TreeAction.GEN, TreeAction.CONT):
+            raise ValueError(f"Unsupported tree action: {action!r}")
+        if not path:
+            return []
+
+        clamped = min(max(reward, 0.0), 1.0)
+        updates: list[tuple[UUID, str]] = []
+
+        for ancestor_id in path[:-1]:
+            post = posteriors.get(ancestor_id)
+            if post is None:
+                post = NodePosterior(node_id=ancestor_id)
+                posteriors[ancestor_id] = post
+            post.update_cont(clamped)
+            updates.append((ancestor_id, "cont"))
+
+        target_id = path[-1]
+        target_post = posteriors.get(target_id)
+        if target_post is None:
+            target_post = NodePosterior(node_id=target_id)
+            posteriors[target_id] = target_post
+
+        if action == TreeAction.GEN:
+            target_post.update_gen(clamped)
+            updates.append((target_id, "gen"))
+        else:
+            target_post.update_cont(clamped)
+            updates.append((target_id, "cont"))
+
+        return updates
