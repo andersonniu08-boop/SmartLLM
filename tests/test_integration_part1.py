@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import os
 import subprocess
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
@@ -98,6 +99,14 @@ def _create_temp_repo(tmp_path: Path) -> Path:
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "initial buggy calc")
     return repo
+
+
+@pytest.fixture(scope="module")
+def _asyncio_loop_factory() -> Callable[[], asyncio.AbstractEventLoop] | None:
+    """Use SelectorEventLoop on Windows because psycopg 3 async rejects ProactorEventLoop."""
+    if sys.platform == "win32":
+        return asyncio.SelectorEventLoop
+    return None
 
 
 @pytest_asyncio.fixture
