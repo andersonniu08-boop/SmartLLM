@@ -1,11 +1,11 @@
-"""Budget controller and diminishing-returns stagnation circuit breaker (Slice 2 stub)."""
+"""Budget controller and diminishing-returns stagnation circuit breaker."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 from smartllm.memory.models import SessionCaps
-from smartllm.types import EconomicMode, UsageRecord, VerificationStage
+from smartllm.types import STAGE_ORDER, EconomicMode, UsageRecord, VerificationStage
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,7 +26,7 @@ class BudgetSnapshot:
 
 
 class BudgetController:
-    """Tracks exact cost (incl. thought/cached tokens) and active compute time (Slice 2 stub)."""
+    """Tracks exact cost (incl. thought/cached tokens) and active compute time."""
 
     def __init__(
         self,
@@ -58,13 +58,18 @@ class BudgetController:
         return self._mode
 
     def record_usage(self, usage: UsageRecord) -> None:
-        raise NotImplementedError("Slice 2: accumulate tokens, thought_tokens, cached_tokens, usd.")
+        self._total_tokens += usage.total_tokens
+        self._thought_tokens += usage.thought_tokens
+        self._cached_tokens += usage.cached_tokens
+        self._total_usd += usage.usd_cost
 
     def add_active_compute_seconds(self, seconds: float) -> None:
-        raise NotImplementedError("Slice 2: accumulate active compute time excluding paused time.")
+        if seconds < 0.0:
+            raise ValueError(f"seconds must be >= 0, got {seconds}.")
+        self._active_compute_seconds += seconds
 
     def record_iteration(self) -> None:
-        raise NotImplementedError("Slice 2: increment completed iteration counter.")
+        self._iterations += 1
 
     def extend_budget(
         self,
@@ -74,16 +79,57 @@ class BudgetController:
         add_minutes: float = 0.0,
         add_iterations: int = 0,
     ) -> None:
-        raise NotImplementedError("Slice 2: extend hard caps on session resume.")
-
-    def has_escalation_headroom(self, min_usd_headroom: float = 0.05) -> bool:
-        raise NotImplementedError(
-            "Slice 2: verify remaining budget headroom before escalation."
+        if add_usd < 0.0 or add_tokens < 0 or add_minutes < 0.0 or add_iterations < 0:
+            raise ValueError("Budget extension deltas must be non-negative.")
+        self._caps = SessionCaps(
+            max_usd_budget=self._caps.max_usd_budget + add_usd,
+            max_total_tokens=self._caps.max_total_tokens + add_tokens,
+            max_wall_clock_minutes=self._caps.max_wall_clock_minutes + add_minutes,
+            max_iterations=self._caps.max_iterations + add_iterations,
+            stagnation_window_k=self._caps.stagnation_window_k,
         )
 
+    def has_escalation_headroom(self, min_usd_headroom: float = 0.05) -> bool:
+        snap = self.snapshot()
+        if snap.exhausted:
+            return False
+        if self._mode == EconomicMode.METERED_API and self._caps.max_usd_budget > 0.0:
+            return (self._caps.max_usd_budget - self._total_usd) >= min_usd_headroom
+        return True
+
     def snapshot(self) -> BudgetSnapshot:
-        raise NotImplementedError(
-            "Slice 2: evaluate hard caps (USD, tokens, active wall-clock minutes, iterations)."
+        stop_reason: str | None = None
+        if self._caps.max_usd_budget > 0.0 and self._total_usd >= self._caps.max_usd_budget:
+            stop_reason = "usd_budget_exhausted"
+        elif self._total_tokens >= self._caps.max_total_tokens:
+            stop_reason = "token_budget_exhausted"
+        elif self._active_compute_seconds >= self._caps.max_wall_clock_minutes * 60.0:
+            stop_reason = "wall_clock_exhausted"
+        elif self._iterations >= self._caps.max_iterations:
+            stop_reason = "max_iterations_reached"
+
+        remaining_usd = (
+            max(0.0, self._caps.max_usd_budget - self._total_usd)
+            if self._caps.max_usd_budget > 0.0
+            else 0.0
+        )
+        remaining_tokens = max(0, self._caps.max_total_tokens - self._total_tokens)
+        remaining_minutes = max(
+            0.0,
+            self._caps.max_wall_clock_minutes - (self._active_compute_seconds / 60.0),
+        )
+        return BudgetSnapshot(
+            total_tokens=self._total_tokens,
+            thought_tokens=self._thought_tokens,
+            cached_tokens=self._cached_tokens,
+            total_usd=self._total_usd,
+            active_compute_seconds=self._active_compute_seconds,
+            iterations=self._iterations,
+            exhausted=stop_reason is not None,
+            stop_reason=stop_reason,
+            remaining_usd=remaining_usd,
+            remaining_tokens=remaining_tokens,
+            remaining_minutes=remaining_minutes,
         )
 
 
@@ -121,18 +167,96 @@ class StagnationCircuitBreaker:
     """
 
     def __init__(self, *, window_k: int = 3, epsilon: float = 1e-4) -> None:
+        if window_k < 1:
+            raise ValueError(f"window_k must be >= 1, got {window_k}.")
+        if epsilon < 0.0:
+            raise ValueError(f"epsilon must be >= 0.0, got {epsilon}.")
         self._window_k = window_k
         self._epsilon = epsilon
+        self._stagnant_iterations = 0
+        self._tripped = False
+        self._best_stage: VerificationStage | None = None
+        self._best_passed_checks = 0
+        self._best_score = 0.0
+        self._seen_error_signatures: set[str] = set()
+        self._last_reason = ""
 
     @property
     def window_k(self) -> int:
         return self._window_k
 
     def observe(self, signal: IterationSignal) -> CircuitBreakerState:
-        raise NotImplementedError("Slice 2: update circuit breaker state from IterationSignal.")
+        prev_best_stage = self._best_stage
+        at_or_above_best_stage = (
+            prev_best_stage is None
+            or STAGE_ORDER[signal.stage_reached] >= STAGE_ORDER[prev_best_stage]
+        )
+
+        stage_improved = (
+            prev_best_stage is None
+            or STAGE_ORDER[signal.stage_reached] > STAGE_ORDER[prev_best_stage]
+            or (
+                signal.stage_reached == prev_best_stage
+                and signal.passed_checks > self._best_passed_checks
+            )
+        )
+        new_assertion_uncovered = at_or_above_best_stage and any(
+            bool(sig) and sig not in self._seen_error_signatures
+            for sig in signal.error_signatures
+        )
+        score_improved = signal.best_score > self._best_score + self._epsilon
+
+        if (
+            prev_best_stage is None
+            or STAGE_ORDER[signal.stage_reached] > STAGE_ORDER[prev_best_stage]
+        ):
+            self._best_stage = signal.stage_reached
+            self._best_passed_checks = signal.passed_checks
+        elif signal.stage_reached == prev_best_stage:
+            self._best_passed_checks = max(self._best_passed_checks, signal.passed_checks)
+
+        if signal.best_score > self._best_score:
+            self._best_score = signal.best_score
+
+        if at_or_above_best_stage:
+            for sig in signal.error_signatures:
+                if sig:
+                    self._seen_error_signatures.add(sig)
+
+        reasons: list[str] = []
+        if stage_improved:
+            reasons.append("stage_improved")
+        if new_assertion_uncovered:
+            reasons.append("new_error_signature")
+        if score_improved:
+            reasons.append("score_improved")
+
+        if reasons:
+            self._stagnant_iterations = 0
+            self._tripped = False
+            self._last_reason = "+".join(reasons)
+        else:
+            self._stagnant_iterations += 1
+            self._tripped = self._stagnant_iterations >= self._window_k
+            self._last_reason = (
+                f"stagnant ({self._stagnant_iterations}/{self._window_k})"
+            )
+
+        return self.state()
 
     def reset(self) -> None:
-        raise NotImplementedError("Slice 2: reset stagnant counter (e.g. after user widen/hint).")
+        self._stagnant_iterations = 0
+        self._tripped = False
+        self._last_reason = "reset"
 
     def state(self) -> CircuitBreakerState:
-        raise NotImplementedError("Slice 2: return current CircuitBreakerState.")
+        return CircuitBreakerState(
+            stagnant_iterations=self._stagnant_iterations,
+            window_k=self._window_k,
+            tripped=self._tripped,
+            best_stage=self._best_stage,
+            best_passed_checks=self._best_passed_checks,
+            best_score=self._best_score,
+            seen_error_signatures=frozenset(self._seen_error_signatures),
+            last_reason=self._last_reason,
+        )

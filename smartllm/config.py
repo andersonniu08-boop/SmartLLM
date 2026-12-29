@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 from typing import Literal
 
@@ -114,16 +115,224 @@ class SmartLLMConfig(BaseModel):
     worktree_root: str | None = None
 
     def effective_max_concurrency(self) -> int:
-        raise NotImplementedError(
-            "Slice 2: cap concurrency to <=2 in overnight_local mode, use max_concurrency in API."
-        )
+        if self.session.mode == EconomicMode.OVERNIGHT_LOCAL:
+            return min(self.concurrency.max_concurrency, 2)
+        return self.concurrency.max_concurrency
 
 
 def preset_config(name: PresetName) -> SmartLLMConfig:
-    """Return one of the built-in SmartLLM role presets (Slice 2 stub)."""
-    raise NotImplementedError(f"Slice 2: build preset config '{name}'.")
+    """Return one of the built-in SmartLLM role presets."""
+    helium_pricing = PricingConfig(
+        input_per_1m_usd=0.30,
+        output_per_1m_usd=2.50,
+        thought_per_1m_usd=2.50,
+        cached_input_per_1m_usd=0.075,
+    )
+    flash_lite_pricing = PricingConfig(
+        input_per_1m_usd=0.10,
+        output_per_1m_usd=0.40,
+        thought_per_1m_usd=0.40,
+        cached_input_per_1m_usd=0.025,
+    )
+    neon_pricing = PricingConfig(
+        input_per_1m_usd=1.25,
+        output_per_1m_usd=10.0,
+        thought_per_1m_usd=10.0,
+        cached_input_per_1m_usd=0.31,
+    )
+
+    if name == "flash_effort_split":
+        return SmartLLMConfig(
+            session=SessionConfig(mode=EconomicMode.METERED_API),
+            models=ModelsConfig(
+                worker_model=RoleModelConfig(
+                    model="gemini-helium",
+                    provider="google_genai",
+                    api_key_env="GEMINI_API_KEY",
+                    reasoning_effort=EffortLevel.LOW,
+                    max_output_tokens=8192,
+                    supports_temperature_with_thinking=False,
+                    pricing=helium_pricing,
+                ),
+                critic_model=RoleModelConfig(
+                    model="gemini-helium",
+                    provider="google_genai",
+                    api_key_env="GEMINI_API_KEY",
+                    reasoning_effort=EffortLevel.HIGH,
+                    max_output_tokens=8192,
+                    supports_temperature_with_thinking=False,
+                    pricing=helium_pricing,
+                ),
+                probe_model=RoleModelConfig(
+                    model="gemini-helium",
+                    provider="google_genai",
+                    api_key_env="GEMINI_API_KEY",
+                    reasoning_effort=EffortLevel.HIGH,
+                    max_output_tokens=8192,
+                    supports_temperature_with_thinking=False,
+                    pricing=helium_pricing,
+                ),
+                compressor_model=RoleModelConfig(
+                    model="gemini-3.5-flash-lite",
+                    provider="google_genai",
+                    api_key_env="GEMINI_API_KEY",
+                    reasoning_effort=EffortLevel.MINIMAL,
+                    max_output_tokens=2048,
+                    supports_temperature_with_thinking=False,
+                    pricing=flash_lite_pricing,
+                ),
+                escalate_model=RoleModelConfig(
+                    model="gemini-4-neon",
+                    provider="google_genai",
+                    api_key_env="GEMINI_API_KEY",
+                    reasoning_effort=EffortLevel.HIGH,
+                    max_output_tokens=8192,
+                    supports_temperature_with_thinking=False,
+                    pricing=neon_pricing,
+                ),
+            ),
+            embeddings=EmbeddingConfig(
+                provider="google_genai",
+                model="gemini-embedding-001",
+                dimensions=1536,
+                api_key_env="GEMINI_API_KEY",
+            ),
+        )
+
+    if name == "hybrid_frontier_byok":
+        frontier_byok_pricing = PricingConfig(
+            input_per_1m_usd=2.0,
+            output_per_1m_usd=8.0,
+            thought_per_1m_usd=8.0,
+            cached_input_per_1m_usd=0.50,
+        )
+        return SmartLLMConfig(
+            session=SessionConfig(mode=EconomicMode.METERED_API),
+            models=ModelsConfig(
+                worker_model=RoleModelConfig(
+                    model="gemini-helium",
+                    provider="google_genai",
+                    api_key_env="GEMINI_API_KEY",
+                    reasoning_effort=EffortLevel.LOW,
+                    max_output_tokens=8192,
+                    supports_temperature_with_thinking=False,
+                    pricing=helium_pricing,
+                ),
+                critic_model=RoleModelConfig(
+                    model="gemini-4-neon",
+                    provider="google_genai",
+                    api_key_env="GEMINI_API_KEY",
+                    reasoning_effort=EffortLevel.HIGH,
+                    max_output_tokens=8192,
+                    supports_temperature_with_thinking=False,
+                    pricing=neon_pricing,
+                ),
+                probe_model=RoleModelConfig(
+                    model="gemini-4-neon",
+                    provider="google_genai",
+                    api_key_env="GEMINI_API_KEY",
+                    reasoning_effort=EffortLevel.HIGH,
+                    max_output_tokens=8192,
+                    supports_temperature_with_thinking=False,
+                    pricing=neon_pricing,
+                ),
+                compressor_model=RoleModelConfig(
+                    model="gemini-3.5-flash-lite",
+                    provider="google_genai",
+                    api_key_env="GEMINI_API_KEY",
+                    reasoning_effort=EffortLevel.MINIMAL,
+                    max_output_tokens=2048,
+                    supports_temperature_with_thinking=False,
+                    pricing=flash_lite_pricing,
+                ),
+                escalate_model=RoleModelConfig(
+                    model="o3",
+                    provider="openai_compat",
+                    base_url="https://api.openai.com/v1",
+                    api_key_env="OPENAI_API_KEY",
+                    reasoning_effort=EffortLevel.HIGH,
+                    max_output_tokens=8192,
+                    supports_temperature_with_thinking=False,
+                    pricing=frontier_byok_pricing,
+                ),
+            ),
+            embeddings=EmbeddingConfig(
+                provider="google_genai",
+                model="gemini-embedding-001",
+                dimensions=1536,
+                api_key_env="GEMINI_API_KEY",
+            ),
+        )
+
+    if name == "overnight_local":
+        local_base_url = "http://localhost:11434/v1"
+        return SmartLLMConfig(
+            session=SessionConfig(
+                mode=EconomicMode.OVERNIGHT_LOCAL,
+                max_usd_budget=0.0,
+                max_total_tokens=5_000_000,
+                max_wall_clock_minutes=480.0,
+                max_iterations=200,
+                stagnation_window_k=4,
+            ),
+            models=ModelsConfig(
+                worker_model=RoleModelConfig(
+                    model="qwen2.5-coder:32b",
+                    provider="openai_compat",
+                    base_url=local_base_url,
+                    reasoning_effort=EffortLevel.LOW,
+                    max_output_tokens=8192,
+                ),
+                critic_model=RoleModelConfig(
+                    model="qwen2.5-coder:32b",
+                    provider="openai_compat",
+                    base_url=local_base_url,
+                    reasoning_effort=EffortLevel.HIGH,
+                    max_output_tokens=8192,
+                ),
+                probe_model=RoleModelConfig(
+                    model="qwen2.5-coder:32b",
+                    provider="openai_compat",
+                    base_url=local_base_url,
+                    reasoning_effort=EffortLevel.HIGH,
+                    max_output_tokens=4096,
+                ),
+                compressor_model=RoleModelConfig(
+                    model="qwen2.5-coder:7b",
+                    provider="openai_compat",
+                    base_url=local_base_url,
+                    reasoning_effort=EffortLevel.MINIMAL,
+                    max_output_tokens=2048,
+                ),
+                escalate_model=RoleModelConfig(
+                    model="qwen2.5-coder:32b",
+                    provider="openai_compat",
+                    base_url=local_base_url,
+                    reasoning_effort=EffortLevel.HIGH,
+                    max_output_tokens=8192,
+                ),
+            ),
+            embeddings=EmbeddingConfig(
+                provider="openai_compat",
+                model="nomic-embed-text",
+                dimensions=768,
+                base_url=local_base_url,
+                api_key_env=None,
+            ),
+            concurrency=ConcurrencyConfig(
+                max_concurrency=1,
+                default_branch_width=2,
+                easy_branch_width=1,
+                hard_branch_width=3,
+            ),
+        )
+
+    raise ValueError(f"Unknown preset name: {name!r}")
 
 
 def load_config(path: str | Path) -> SmartLLMConfig:
-    """Load and validate a smartllm.toml file into SmartLLMConfig (Slice 2 stub)."""
-    raise NotImplementedError(f"Slice 2: load TOML configuration from {path}.")
+    """Load and validate a smartllm.toml file into SmartLLMConfig."""
+    config_path = Path(path)
+    with config_path.open("rb") as fh:
+        data = tomllib.load(fh)
+    return SmartLLMConfig.model_validate(data)
