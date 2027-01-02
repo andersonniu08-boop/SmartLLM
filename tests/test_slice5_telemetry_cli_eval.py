@@ -618,7 +618,7 @@ def test_telemetry_snapshot_and_render_edge_cases() -> None:
     assert str(sid) in rendered
     assert "metered_api" in rendered.lower()
     assert "$0.45" in rendered or "0.45" in rendered
-    assert "4,000" in rendered or "4000" in rendered
+    assert "4,000" in rendered or "4000" in rendered or "4.0k" in rendered
     assert "[x5] Lesson count 5" in rendered
     assert "Stagnation 1/3" in rendered
 

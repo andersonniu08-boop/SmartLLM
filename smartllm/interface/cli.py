@@ -430,6 +430,9 @@ async def run_cli_async(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    # Parse args before entering asyncio.run so --help / arg errors work
+    # even when main() is invoked from an active event loop.
+    build_parser().parse_args(argv)
     if sys.platform == "win32":
         return asyncio.run(
             run_cli_async(argv),
