@@ -797,14 +797,24 @@ async def test_protected_path_violator_only_zero_reward_and_score(
         def __init__(self) -> None:
             self._n = 0
 
-        def initial_state(self, task: TaskSpec) -> str:
-            return "base-state"
+        @property
+        def domain_name(self) -> str:
+            return "code_git"
 
-        async def apply_action(self, state_ref: str, action: ModelOutput) -> str:
+        @property
+        def has_deterministic_tier0(self) -> bool:
+            return True
+
+        async def snapshot_initial_state(self, task: TaskSpec) -> StateRef:
+            return StateRef(ref_id="base-state", domain="code_git")
+
+        async def apply_candidate(self, env: EnvHandle, output: ModelOutput) -> StateRef:
             self._n += 1
-            return f"violator-{self._n}"
+            return StateRef(ref_id=f"violator-{self._n}", domain="code_git")
 
-        async def verify(self, state_ref: str, task: TaskSpec) -> GroundingSignal:
+        async def verify_deterministic(
+            self, env: EnvHandle, state: StateRef
+        ) -> GroundingSignal:
             return GroundingSignal(
                 passed_all=True,
                 stage_reached=VerificationStage.TESTS_PASSED,
@@ -815,7 +825,9 @@ async def test_protected_path_violator_only_zero_reward_and_score(
                 protected_path_violation=True,
             )
 
-        async def render_for_critic(self, state_ref: str, task: TaskSpec) -> str:
+        async def render_for_critic(
+            self, parent: StateRef, child: StateRef, signal: GroundingSignal
+        ) -> str:
             return "diff --git a/tests/test_calc.py b/tests/test_calc.py"
 
         async def isolate_env(self, state_ref: StateRef) -> EnvHandle:
