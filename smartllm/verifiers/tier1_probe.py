@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from dataclasses import replace
 from typing import Any
 
 from smartllm.adapters.base import DomainAdapter
@@ -199,7 +200,9 @@ class ProbeVerifier:
             try:
                 for idx, probe in enumerate(probes):
                     result = await self._adapter.run_probe(env, candidate.state_ref, probe)
-                    results_per_probe[idx].append(result)
+                    results_per_probe[idx].append(
+                        replace(result, candidate_node_id=candidate.node_id)
+                    )
             finally:
                 await self._adapter.release_env(env)
 

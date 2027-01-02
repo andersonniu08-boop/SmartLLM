@@ -45,6 +45,7 @@ from smartllm.types import (
     SessionStatus,
     TaskSpec,
     UsageRecord,
+    VerificationStage,
 )
 from smartllm.verifiers.tier0 import Tier0Ranker
 from smartllm.verifiers.tier1_probe import ProbeVerifier, extract_json_value
@@ -976,9 +977,16 @@ class Orchestrator:
                 if crit_decision is not None and crit_decision.reward_scores:
                     reward = max(crit_decision.reward_scores.values())
                 elif failing:
-                    reward = max(
-                        min(max(sig.deterministic_score, 0.0), 1.0) for _, sig in failing
-                    )
+                    eligible_failing = [
+                        sig for _, sig in failing if not sig.protected_path_violation
+                    ]
+                    if eligible_failing:
+                        reward = max(
+                            min(max(sig.deterministic_score, 0.0), 1.0)
+                            for sig in eligible_failing
+                        )
+                    else:
+                        reward = 0.0
                 else:
                     reward = 0.0
 
@@ -1005,13 +1013,28 @@ class Orchestrator:
             for anc_id, _ in backprop_updates[:-1]:
                 await self._store.update_cont_posterior(anc_id, reward)
 
-            iter_best_node, iter_best_sig, _ = max(
-                evaluated,
-                key=lambda item: item[1].rank_key(),
-            )
+            eligible_evaluated = [
+                item for item in evaluated if not item[1].protected_path_violation
+            ]
+            if eligible_evaluated:
+                iter_best_node, iter_best_sig, _ = max(
+                    eligible_evaluated,
+                    key=lambda item: item[1].rank_key(),
+                )
+                iter_best_stage = iter_best_sig.stage_reached
+                iter_best_passed_checks = iter_best_sig.passed_checks
+                iter_best_score = iter_best_sig.deterministic_score
+            else:
+                iter_best_node, iter_best_sig, _ = max(
+                    evaluated,
+                    key=lambda item: item[1].rank_key(),
+                )
+                iter_best_stage = VerificationStage.PATCH_FAILED
+                iter_best_passed_checks = 0
+                iter_best_score = 0.0
             if parent_node.node_id != root_id:
                 parent_sig = parent_node.grounding
-                improved_over_parent = (
+                improved_over_parent = bool(eligible_evaluated) and (
                     parent_sig is None
                     or iter_best_sig.rank_key() > parent_sig.rank_key()
                 )
@@ -1034,8 +1057,8 @@ class Orchestrator:
                     "iteration": budget.snapshot().iterations,
                     "action": decision.action.value,
                     "reward": reward,
-                    "best_stage": iter_best_sig.stage_reached.value,
-                    "best_score": iter_best_sig.deterministic_score,
+                    "best_stage": iter_best_stage.value,
+                    "best_score": iter_best_score,
                     "oracle_solved": oracle_solved,
                 },
             )
@@ -1073,10 +1096,10 @@ class Orchestrator:
             )
             cb_state = breaker.observe(
                 IterationSignal(
-                    stage_reached=iter_best_sig.stage_reached,
-                    passed_checks=iter_best_sig.passed_checks,
+                    stage_reached=iter_best_stage,
+                    passed_checks=iter_best_passed_checks,
                     error_signatures=sig_tuple,
-                    best_score=iter_best_sig.deterministic_score,
+                    best_score=iter_best_score,
                 )
             )
             if cb_state.tripped:

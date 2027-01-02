@@ -547,6 +547,8 @@ async def test_probe_verifier_guards_parsing_divergence_and_env_cleanup() -> Non
     assert evidence[1].outputs_diverge is True
     assert len(evidence[0].results) == 2
     assert len(evidence[1].results) == 2
+    for ev in evidence:
+        assert [r.candidate_node_id for r in ev.results] == [c1.node_id, c2.node_id]
     # All isolated environments released.
     assert len(adapter.isolated_refs) == 2
     assert len(adapter.released_env_ids) == 2

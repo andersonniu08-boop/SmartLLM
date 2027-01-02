@@ -786,3 +786,108 @@ def test_domain_isolation_ast_check_part2() -> None:
 
     assert files_checked > 0
     assert violations == [], "Domain isolation violated:\n" + "\n".join(violations)
+
+
+async def test_protected_path_violator_only_zero_reward_and_score(
+    part2_dsn: str,
+) -> None:
+    """F1 regression: all-violator iteration gives reward=0.0 and breaker best_score=0.0."""
+
+    class _ViolatorOnlyAdapter:
+        def __init__(self) -> None:
+            self._n = 0
+
+        def initial_state(self, task: TaskSpec) -> str:
+            return "base-state"
+
+        async def apply_action(self, state_ref: str, action: ModelOutput) -> str:
+            self._n += 1
+            return f"violator-{self._n}"
+
+        async def verify(self, state_ref: str, task: TaskSpec) -> GroundingSignal:
+            return GroundingSignal(
+                passed_all=True,
+                stage_reached=VerificationStage.TESTS_PASSED,
+                deterministic_score=1.0,
+                passed_checks=1,
+                total_checks=1,
+                error_signature="",
+                protected_path_violation=True,
+            )
+
+        async def render_for_critic(self, state_ref: str, task: TaskSpec) -> str:
+            return "diff --git a/tests/test_calc.py b/tests/test_calc.py"
+
+        async def isolate_env(self, state_ref: StateRef) -> EnvHandle:
+            return EnvHandle(
+                env_id=f"env-{state_ref.ref_id}",
+                state_ref=state_ref,
+                workdir="",
+            )
+
+        async def run_probe(
+            self, env: EnvHandle, state_ref: StateRef, probe: ProbeInput
+        ) -> ProbeResult:
+            return ProbeResult(
+                probe_id=probe.probe_id,
+                candidate_node_id=uuid4(),
+                exit_code=0,
+                stdout="",
+                stderr="",
+            )
+
+        async def release_env(self, env: EnvHandle) -> None:
+            return None
+
+    task = TaskSpec(
+        task_id="f1-violator-only",
+        domain="code_git",
+        prompt="Fix calc.py without touching tests",
+        repo_path="/nonexistent",
+        base_ref="HEAD",
+        verify_commands=("pytest -q",),
+        protected_paths=("tests/*",),
+    )
+
+    cfg = preset_config("flash_effort_split")
+    cfg = cfg.model_copy(
+        update={
+            "session": cfg.session.model_copy(
+                update={
+                    "stagnation_window_k": 5,
+                    "max_iterations": 1,
+                    "max_usd_budget": 1.0,
+                }
+            )
+        }
+    )
+
+    store = PostgresSearchStore(part2_dsn, embedding_dim=INTEGRATION_DIM)
+    await store.open()
+    try:
+        await store.init_schema(embedding_dim=INTEGRATION_DIM)
+
+        def responder(req: ModelRequest, attempt: int) -> str:
+            if req.role == Role.PLANNER:
+                return '{"difficulty": "easy", "branch_width": 1}'
+            return "```diff\n--- a/tests/test_calc.py\n+++ b/tests/test_calc.py\n```"
+
+        adapter: Any = _ViolatorOnlyAdapter()
+        orch = _build_live_orchestrator(
+            cfg=cfg,
+            store=store,
+            adapter=adapter,
+            mock_client=MockModelClient(responder=responder),
+            mock_embed=MockEmbeddingClient(dim=INTEGRATION_DIM),
+        )
+        res = await orch.run(task)
+        assert res.solved is False
+
+        events = await store.list_events(res.session_id)
+        iter_events = [e for e in events if e.event_type == "iteration.completed"]
+        assert len(iter_events) == 1
+        assert iter_events[0].payload["reward"] == 0.0
+        assert iter_events[0].payload["best_score"] == 0.0
+        assert iter_events[0].payload["best_stage"] == "patch_failed"
+    finally:
+        await store.close()
